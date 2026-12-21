@@ -1,0 +1,1445 @@
+from __future__ import annotations
+
+import copy
+import ctypes
+import os
+from pathlib import Path
+import re
+import sys
+
+from PySide6.QtCore import (
+    QByteArray,
+    QObject,
+    QProcess,
+    QProcessEnvironment,
+    QRunnable,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    Signal,
+    Slot,
+)
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QDesktopServices,
+    QFont,
+    QIcon,
+    QPainter,
+    QPalette,
+    QPixmap,
+)
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QPlainTextEdit,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import __version__
+from .core import (
+    DesktopExitTimeout,
+    Installation,
+    Store,
+    SwitcherError,
+    auth_status,
+    decrypt_key,
+    desktop_processes,
+    discover_installation,
+    encrypt_key,
+    force_exit_desktop,
+    import_current,
+    launch_desktop,
+    make_profile,
+    exit_desktop as request_desktop_exit,
+    login_parameters,
+    test_connection,
+    time_label,
+    validate_profile,
+)
+
+
+STYLE = """
+* { font-family: 'Microsoft YaHei UI', 'Segoe UI'; font-size: 13px; }
+QMainWindow, QDialog { background: #ffffff; color: #282d3b; }
+QWidget { color: #282d3b; }
+QLabel { background: transparent; border: none; }
+QToolTip { background: #ffffff; color: #454d5d; border: 1px solid #e2e5ed; padding: 6px; }
+QFrame#Sidebar { background: #fafbfc; border-right: 1px solid #ebedf2; }
+QLabel#Brand { font-size: 16px; font-weight: 700; letter-spacing: 0.3px; }
+QLabel#Eyebrow { color: #7e8294; font-size: 10px; font-weight: 600; letter-spacing: 2px; }
+QLabel#PageTitle { font-size: 27px; font-weight: 700; }
+QLabel#Muted { color: #6c7483; }
+QLabel#Small { color: #6e7685; font-size: 11px; }
+QLabel#SectionTitle { font-size: 16px; font-weight: 600; }
+QLabel#HeroTitle { font-size: 25px; font-weight: 700; }
+QLabel#StatValue { font-size: 14px; font-weight: 600; }
+QFrame#Card { background: #ffffff; border: 1px solid #e4e7ee; border-radius: 14px; }
+QFrame#Card[selected='true'] { background: #fbfaff; border: 1px solid #b9a9e5; }
+QFrame#Hero { background: #ffffff; border: 1px solid #e3deee; border-radius: 18px; }
+QFrame#ImportCard { background: #fcfcfd; border: 1px dashed #dfe3eb; border-radius: 14px; }
+QFrame#Divider { background: #eeedf3; max-height: 1px; border: none; }
+QFrame#SidebarStatus { background: #ffffff; border: 1px solid #e7eaf0; border-radius: 12px; }
+QPushButton { background: #ffffff; color: #4b5363; border: 1px solid #dde2ea; border-radius: 8px; padding: 10px 16px; font-weight: 500; }
+QPushButton:hover { background: #f5f6fa; border-color: #c7ceda; }
+QPushButton:pressed { background: #edf0f6; }
+QPushButton:focus { border: 1px solid #aa95df; }
+QPushButton:disabled { color: #969dac; background: #f6f7fa; border-color: #e8ebf0; }
+QPushButton#Primary { background: #efebfa; border-color: #e3dbf5; color: #66509c; font-weight: 700; }
+QPushButton#Primary:hover { background: #e6dff7; border-color: #d6caee; }
+QPushButton#Primary:pressed { background: #dcd2f1; }
+QPushButton#Launch { background: #7c65b8; border-color: #7c65b8; color: #ffffff; font-weight: 700; padding: 12px 20px; }
+QPushButton#Launch:hover { background: #6c55a8; border-color: #6c55a8; }
+QPushButton#Launch:pressed { background: #5e4897; }
+QPushButton#Ghost { background: transparent; border: 1px solid #e0e4ec; }
+QPushButton#Quiet { background: transparent; border: none; color: #707989; padding: 8px; }
+QPushButton#Quiet:hover { background: #f2f4f8; color: #4c5365; }
+QPushButton#Nav { background: transparent; color: #697284; border: none; text-align: left; padding: 13px 16px; border-radius: 9px; }
+QPushButton#Nav:hover { background: #f1f3f7; color: #343b4c; }
+QPushButton#Nav:checked { background: #efebf8; color: #7258a8; }
+QPushButton#Filter { background: transparent; color: #747d8c; border: none; padding: 7px 12px; border-radius: 7px; }
+QPushButton#Filter:checked { background: #f0edf8; color: #7258a8; }
+QPushButton#Selected { background: #f1edf9; color: #7961ad; border: 1px solid #e5ddf3; }
+QPushButton#Type { padding: 12px; color: #70798b; background: #ffffff; border: 1px solid #e0e4ec; }
+QPushButton#Type:checked { background: #f7f4fe; border-color: #b6a1de; color: #7258a8; }
+QLineEdit, QComboBox { background: #ffffff; color: #353c4c; border: 1px solid #dde2ea; border-radius: 8px; padding: 10px 12px; selection-background-color: #e5ddf5; selection-color: #4b396d; }
+QLineEdit:focus, QComboBox:focus { border-color: #aa95d8; }
+QLineEdit:read-only { background: #fafbfc; color: #6f7888; }
+QComboBox::drop-down { border: none; width: 28px; }
+QComboBox QAbstractItemView { background: #ffffff; selection-background-color: #f0ebfa; selection-color: #66509c; color: #454d5f; border: 1px solid #e1e5ed; padding: 5px; }
+QScrollArea { background: transparent; border: none; }
+QScrollArea > QWidget > QWidget { background: transparent; }
+QScrollBar:vertical { background: transparent; width: 7px; margin: 2px 0; }
+QScrollBar::handle:vertical { background: #d8dde6; border-radius: 3px; min-height: 35px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QMenu { background: #ffffff; border: 1px solid #e0e4ec; border-radius: 8px; padding: 6px; }
+QMenu::item { padding: 9px 22px; border-radius: 5px; }
+QMenu::item:selected { background: #f1edf9; }
+QMessageBox { background: #ffffff; }
+QPlainTextEdit { background: #fafbfc; color: #4b5363; border: 1px solid #e0e4ec; border-radius: 9px; padding: 10px; font-family: 'Consolas', 'Microsoft YaHei UI'; font-size: 12px; }
+"""
+
+
+def apply_theme(app: QApplication) -> None:
+    app.setStyle("Fusion")
+    app.setFont(QFont("Microsoft YaHei UI", 10))
+    app.styleHints().setColorScheme(Qt.ColorScheme.Light)
+    palette = QPalette()
+    for role, color in (
+        (QPalette.ColorRole.Window, "#ffffff"),
+        (QPalette.ColorRole.WindowText, "#282d3b"),
+        (QPalette.ColorRole.Base, "#ffffff"),
+        (QPalette.ColorRole.AlternateBase, "#f8f9fc"),
+        (QPalette.ColorRole.Text, "#353c4c"),
+        (QPalette.ColorRole.Button, "#ffffff"),
+        (QPalette.ColorRole.ButtonText, "#4b5363"),
+        (QPalette.ColorRole.ToolTipBase, "#ffffff"),
+        (QPalette.ColorRole.ToolTipText, "#454d5d"),
+        (QPalette.ColorRole.Highlight, "#e5ddf5"),
+        (QPalette.ColorRole.HighlightedText, "#4b396d"),
+        (QPalette.ColorRole.PlaceholderText, "#8b93a1"),
+        (QPalette.ColorRole.Link, "#7961ad"),
+    ):
+        palette.setColor(role, QColor(color))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor("#969dac"))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#969dac"))
+    app.setPalette(palette)
+    app.setStyleSheet(STYLE)
+
+
+PATHS = {
+    "code": '<path d="m8 6-5 6 5 6m8-12 5 6-5 6M14 4l-4 16"/>',
+    "grid": '<rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/>',
+    "users": '<circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2m1-15a3 3 0 0 1 0 6m2 3a5 5 0 0 1 3 5v1"/>',
+    "sliders": '<path d="M4 6h5m5 0h6M4 12h10m5 0h1M4 18h2m5 0h9"/><circle cx="11.5" cy="6" r="2.5"/><circle cx="16.5" cy="12" r="2.5"/><circle cx="8.5" cy="18" r="2.5"/>',
+    "plus": '<path d="M12 5v14M5 12h14"/>',
+    "arrow": '<path d="M5 12h14m-6-6 6 6-6 6"/>',
+    "download": '<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>',
+    "key": '<circle cx="8" cy="8" r="5"/><path d="m12 12 9 9m-3-3 3-3m-6 0 3-3"/>',
+    "spark": '<path d="m12 2 2.8 7.2L22 12l-7.2 2.8L12 22l-2.8-7.2L2 12l7.2-2.8Z"/>',
+    "folder": '<path d="M3 7V5h6l2 3h10v12H3Z"/>',
+    "more": '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+    "check": '<path d="m5 12 4 4L19 6"/>',
+    "shield": '<path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Z"/><path d="m8 12 3 3 5-6"/>',
+    "refresh": '<path d="M20 7v5h-5M4 17v-5h5"/><path d="M5 8a8 8 0 0 1 14-3l1 3M4 16l1 3a8 8 0 0 0 14-3"/>',
+    "external": '<path d="M14 3h7v7m0-7L10 14M10 3H3v18h18v-7"/>',
+    "eye": '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
+    "logout": '<path d="M9 4H4v16h5m4-13 5 5-5 5m-5-5h13"/>',
+}
+
+
+def icon(name: str, color: str = "#7c8595", size: int = 20) -> QIcon:
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{PATHS.get(name, PATHS["code"])}</svg>'
+    pix = QPixmap(size * 2, size * 2)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    QSvgRenderer(QByteArray(svg.encode())).render(painter)
+    painter.end()
+    pix.setDevicePixelRatio(2)
+    return QIcon(pix)
+
+
+def app_icon() -> QIcon:
+    pix = QPixmap(256, 256)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#efebfa"))
+    painter.drawRoundedRect(0, 0, 256, 256, 58, 58)
+    painter.drawPixmap(40, 40, 176, 176, icon("code", "#7961ad", 176).pixmap(352, 352))
+    painter.end()
+    return QIcon(pix)
+
+
+def label(text: str, name: str = "", wrap: bool = False) -> QLabel:
+    item = QLabel(text)
+    if name:
+        item.setObjectName(name)
+    item.setWordWrap(wrap)
+    item.setTextFormat(Qt.TextFormat.PlainText)
+    return item
+
+
+def button(
+    text: str, action, name: str = "", symbol: str = "", color: str = "#7c8595"
+) -> QPushButton:
+    item = QPushButton(text)
+    if name:
+        item.setObjectName(name)
+    if symbol:
+        item.setIcon(icon(symbol, color))
+        item.setIconSize(QSize(18, 18))
+    item.setCursor(Qt.CursorShape.PointingHandCursor)
+    if action:
+        item.clicked.connect(action)
+    return item
+
+
+def badge(text: str, tone: str = "purple") -> QLabel:
+    colors = {
+        "purple": ("#f1edf9", "#7961ad"),
+        "green": ("#edf7f0", "#2c7b53"),
+        "gray": ("#f2f4f7", "#626b7c"),
+        "amber": ("#fff6e5", "#926f2a"),
+    }
+    bg, fg = colors[tone]
+    item = label(text)
+    item.setStyleSheet(
+        f"QLabel {{ background: {bg}; color: {fg}; font-size: 11px; padding: 4px 9px; border-radius: 6px; }}"
+    )
+    item.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+    return item
+
+
+def frame(name: str = "Card") -> QFrame:
+    item = QFrame()
+    item.setObjectName(name)
+    return item
+
+
+def page_layout(widget: QWidget) -> QVBoxLayout:
+    layout = QVBoxLayout(widget)
+    layout.setContentsMargins(34, 28, 34, 28)
+    layout.setSpacing(22)
+    return layout
+
+
+def scroll(widget: QWidget) -> QScrollArea:
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    area.setWidget(widget)
+    return area
+
+
+class TaskSignals(QObject):
+    done = Signal(object)
+    failed = Signal(str, object)
+
+
+class Task(QRunnable):
+    def __init__(self, function):
+        super().__init__()
+        self.function = function
+        self.signals = TaskSignals()
+
+    @Slot()
+    def run(self):
+        try:
+            self.signals.done.emit(self.function())
+        except SwitcherError as exc:
+            self.signals.failed.emit(str(exc), exc)
+        except OSError:
+            self.signals.failed.emit("文件或程序无法访问，请检查目录权限和安装路径。", None)
+        except Exception:
+            self.signals.failed.emit("操作未完成，请检查设置后重试。", None)
+
+
+class ProfileDialog(QDialog):
+    def __init__(self, window: "Window", profile: dict, new: bool = False):
+        super().__init__(window)
+        self.window = window
+        self.profile = copy.deepcopy(profile)
+        self.new = new
+        self.setWindowTitle("新增账户" if new else "编辑账户")
+        self.resize(610, 740)
+        self.setMinimumSize(540, 580)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(28, 26, 28, 16)
+        layout.setSpacing(15)
+        layout.addWidget(label("添加一个新环境" if new else "让配置适合你的工作", "SectionTitle"))
+        layout.addWidget(label("在 API Key 接口和 ChatGPT 官方登录之间自由选择。", "Muted", True))
+        type_row = QHBoxLayout()
+        self.types = QButtonGroup(self)
+        for index, (text, kind, symbol) in enumerate(
+            (("API Key 接口", "api", "key"), ("ChatGPT 官方", "chatgpt", "spark"))
+        ):
+            item = button(text, None, "Type", symbol)
+            item.setCheckable(True)
+            item.setChecked(profile["kind"] == kind)
+            self.types.addButton(item, index)
+            item.setEnabled(new or profile["kind"] == kind)
+            type_row.addWidget(item)
+        layout.addLayout(type_row)
+        self.name = self.field(layout, "账户名称", profile.get("name", ""), "例如：我的日常 API")
+        self.name.setMaxLength(64)
+        self.api_panel = QWidget()
+        api_layout = QVBoxLayout(self.api_panel)
+        api_layout.setContentsMargins(0, 0, 0, 0)
+        api_layout.setSpacing(13)
+        self.base_url = self.field(
+            api_layout, "API 地址", profile.get("base_url", ""), "https://api.example.com/v1"
+        )
+        try:
+            saved_key = decrypt_key(profile.get("api_key", ""))
+        except SwitcherError:
+            saved_key = ""
+        self.original_key = saved_key
+        self.tested = None
+        self.key = self.field(
+            api_layout, "API Key", saved_key, "档案加密保存，切换后共享 auth.json 包含明文密钥"
+        )
+        self.key.setEchoMode(QLineEdit.EchoMode.Password)
+        reveal = QAction(icon("eye"), "显示 / 隐藏密钥", self)
+        reveal.setCheckable(True)
+        reveal.toggled.connect(
+            lambda checked: self.key.setEchoMode(
+                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+            )
+        )
+        self.key.addAction(reveal, QLineEdit.ActionPosition.TrailingPosition)
+        layout.addWidget(self.api_panel)
+        self.official_hint = label(
+            "点击主页面的「登录 ChatGPT」，通过官方浏览器流程授权。官方身份保存在原来的 Codex 环境，所有档案共用当前登录身份。",
+            "Muted",
+            True,
+        )
+        layout.addWidget(self.official_hint)
+        two = QHBoxLayout()
+        a, b = QVBoxLayout(), QVBoxLayout()
+        self.model = self.field(
+            a, "模型名称", profile.get("model", ""), "ChatGPT 可留空，使用官方默认模型"
+        )
+        b.addWidget(label("推理强度", "Muted"))
+        self.effort = QComboBox()
+        for title, value in (
+            ("极低 · minimal", "minimal"),
+            ("低 · low", "low"),
+            ("中 · medium", "medium"),
+            ("高 · high", "high"),
+            ("最高 · xhigh", "xhigh"),
+        ):
+            self.effort.addItem(title, value)
+        self.effort.setCurrentIndex(max(0, self.effort.findData(profile.get("effort", "high"))))
+        b.addWidget(self.effort)
+        two.addLayout(a, 3)
+        two.addLayout(b, 2)
+        layout.addLayout(two)
+        layout.addWidget(label("启动工作目录", "Muted"))
+        row = QHBoxLayout()
+        self.project = QLineEdit(profile.get("project", str(Path.home())))
+        row.addWidget(self.project, 1)
+        row.addWidget(button("选择", self.browse_project, "Ghost", "folder"))
+        layout.addLayout(row)
+        layout.addWidget(
+            label("这是程序启动时的工作目录，桌面端项目仍可在官方界面中选择。", "Small", True)
+        )
+        self.feedback = label("", "Muted", True)
+        layout.addWidget(self.feedback)
+        layout.addStretch()
+        outer.addWidget(scroll(content), 1)
+        actions = QHBoxLayout()
+        actions.setContentsMargins(28, 14, 28, 22)
+        self.test_button = button("测试接口", self.test, "Ghost", "refresh")
+        actions.addWidget(self.test_button)
+        actions.addStretch()
+        actions.addWidget(button("取消", self.reject, "Ghost"))
+        self.save_button = button("保存账户", self.save, "Primary", "check", "#66509c")
+        actions.addWidget(self.save_button)
+        outer.addLayout(actions)
+        self.types.idClicked.connect(self.update_type)
+        self.update_type()
+
+    def field(self, layout, title: str, value: str, placeholder: str) -> QLineEdit:
+        group = QVBoxLayout()
+        group.setSpacing(7)
+        group.addWidget(label(title, "Muted"))
+        entry = QLineEdit(value)
+        entry.setPlaceholderText(placeholder)
+        entry.setMaxLength(8192 if title == "API Key" else 1000)
+        group.addWidget(entry)
+        layout.addLayout(group)
+        return entry
+
+    def update_type(self, *_):
+        api = self.types.checkedId() == 0
+        self.api_panel.setVisible(api)
+        self.official_hint.setVisible(not api)
+        self.test_button.setVisible(api)
+        self.model.setPlaceholderText(
+            "例如：服务商提供的模型 ID" if api else "留空使用官方默认模型"
+        )
+
+    def browse_project(self):
+        path = QFileDialog.getExistingDirectory(self, "选择启动工作目录", self.project.text())
+        if path:
+            self.project.setText(path)
+
+    def values(self, require_key: bool = False) -> dict:
+        profile = copy.deepcopy(self.profile)
+        profile.update(
+            {
+                "name": self.name.text().strip(),
+                "kind": "api" if self.types.checkedId() == 0 else "chatgpt",
+                "base_url": self.base_url.text().strip(),
+                "model": self.model.text().strip(),
+                "effort": self.effort.currentData(),
+                "project": self.project.text().strip() or str(Path.home()),
+            }
+        )
+        if (
+            profile["kind"] == "api"
+            and self.original_key
+            and self.key.text().strip() == self.original_key
+            and profile["base_url"].rstrip("/") != self.profile.get("base_url", "").rstrip("/")
+            and not self.key.isModified()
+        ):
+            raise SwitcherError("API 地址已更改，请重新输入对应的密钥，或清空密钥后保存。")
+        profile["api_key"] = (
+            encrypt_key(self.key.text().strip()) if profile["kind"] == "api" else ""
+        )
+        fingerprint = (profile.get("base_url"), profile.get("model"), self.key.text().strip())
+        if self.tested and self.tested[0] == fingerprint:
+            profile["last_test"], profile["last_test_at"] = self.tested[1:]
+        elif fingerprint != (
+            self.profile.get("base_url"),
+            self.profile.get("model"),
+            self.original_key,
+        ):
+            profile["last_test"] = ""
+            profile["last_test_at"] = ""
+        validate_profile(profile, require_key=require_key)
+        return profile
+
+    def save(self):
+        try:
+            self.profile = self.values()
+            self.window.store.put(self.profile)
+            self.accept()
+        except (SwitcherError, OSError) as exc:
+            self.feedback.setText(
+                str(exc) if isinstance(exc, SwitcherError) else "保存失败，请检查数据目录权限。"
+            )
+
+    def test(self):
+        try:
+            profile = self.values(require_key=True)
+        except SwitcherError as exc:
+            self.feedback.setText(str(exc))
+            return
+        self.test_button.setEnabled(False)
+        self.feedback.setText("正在读取 /models，通常需要几秒钟…")
+
+        def completed(result):
+            if not self.isVisible():
+                return
+            code, text = result
+            self.feedback.setText(text)
+            self.test_button.setEnabled(True)
+            self.tested = (
+                (profile.get("base_url"), profile.get("model"), decrypt_key(profile["api_key"])),
+                code,
+                time_label(),
+            )
+
+        def failed(text, _error=None):
+            if self.isVisible():
+                self.feedback.setText(text)
+                self.test_button.setEnabled(True)
+
+        self.window.work(lambda: test_connection(profile), completed, failed)
+
+
+class LoginDialog(QDialog):
+    """Keep official login output visible and recover from blocked loopback ports."""
+
+    completed = Signal()
+
+    def __init__(self, window: "Window", profile: dict):
+        super().__init__(window)
+        self.window = window
+        self.profile = copy.deepcopy(profile)
+        self.process = None
+        self.device = False
+        self.output = ""
+        self.login_url = ""
+        self.device_code = ""
+        self.canceled = False
+        self.setWindowTitle("登录 ChatGPT · " + profile["name"])
+        self.resize(690, 570)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(26, 24, 26, 24)
+        layout.setSpacing(16)
+        layout.addWidget(label("登录你的 ChatGPT 账户", "SectionTitle"))
+        self.status = label("正在启动官方登录流程…", "Muted", True)
+        layout.addWidget(self.status)
+        self.code_label = label("", "HeroTitle")
+        self.code_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.code_label.hide()
+        layout.addWidget(self.code_label)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(600)
+        layout.addWidget(self.log, 1)
+        layout.addWidget(
+            label(
+                "在官方页面完成授权。此窗口会保留错误详情；关闭窗口会取消本次等待。", "Small", True
+            )
+        )
+        row = QHBoxLayout()
+        self.open_button = button("打开授权页面", self.open_url, "Ghost", "external")
+        self.open_button.setEnabled(False)
+        row.addWidget(self.open_button)
+        self.copy_button = button("复制设备码", self.copy_code, "Ghost")
+        self.copy_button.hide()
+        row.addWidget(self.copy_button)
+        row.addStretch()
+        self.device_button = button("使用设备码登录", lambda: self.restart(True), "Ghost")
+        row.addWidget(self.device_button)
+        self.close_button = button("取消", self.reject, "Ghost")
+        row.addWidget(self.close_button)
+        layout.addLayout(row)
+
+    def start(self, device=False):
+        self.device = device
+        self.output = ""
+        self.login_url = ""
+        self.device_code = ""
+        self.canceled = False
+        self.open_button.setEnabled(False)
+        self.code_label.hide()
+        self.copy_button.hide()
+        self.close_button.setText("取消")
+        try:
+            args, home, env = login_parameters(
+                self.window.store, self.profile, self.window.installation, device
+            )
+        except (SwitcherError, OSError) as exc:
+            self.status.setText(
+                str(exc) if isinstance(exc, SwitcherError) else "无法访问账户目录，请检查权限。"
+            )
+            self.close_button.setText("关闭")
+            return
+        process = QProcess(self)
+        self.process = process
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        environment = QProcessEnvironment()
+        for key, value in env.items():
+            environment.insert(key, value)
+        process.setProcessEnvironment(environment)
+        process.setWorkingDirectory(str(home))
+        process.readyReadStandardOutput.connect(lambda: self.read_output(process))
+        process.finished.connect(lambda code, state: self.finished_login(process, code))
+        process.errorOccurred.connect(lambda error: self.process_error(process, error))
+        self.status.setText(
+            "正在请求设备码，无需占用本地回调端口…"
+            if device
+            else "正在打开官方浏览器授权；若没有打开，可用下方按钮重试。"
+        )
+        self.device_button.setEnabled(False)
+        process.start(args[0], args[1:])
+
+    def read_output(self, process):
+        if process is not self.process:
+            return
+        raw = bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw)
+        self.output = (self.output + text)[-60000:]
+        self.log.setPlainText(self.output)
+        self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
+        for match in re.findall(r"https://[^\s<>\x1b]+", self.output):
+            candidate = match.rstrip(').,;"')
+            if candidate.startswith(("https://auth.openai.com/", "https://chatgpt.com/")):
+                self.login_url = candidate
+                self.open_button.setEnabled(True)
+                break
+        if self.device:
+            codes = re.findall(r"\b[A-Z0-9]{4,5}-[A-Z0-9]{4,5}\b", self.output)
+            if codes:
+                self.device_code = codes[-1]
+                self.code_label.setText(self.device_code)
+                self.code_label.show()
+                self.copy_button.show()
+                self.status.setText(
+                    "打开官方授权页面并输入此设备码，然后在这里等待登录完成。若页面提示未启用设备码，请在 ChatGPT 安全设置中开启。"
+                )
+        if not self.device and self.login_url:
+            self.device_button.setEnabled(True)
+
+    def finished_login(self, process, code):
+        if process is not self.process or self.canceled:
+            return
+        self.read_output(process)
+        self.device_button.setEnabled(True)
+        if code == 0 and auth_status(self.window.store.home(self.profile))[0] == "ready":
+            self.status.setText("登录成功。官方凭据已保存到原来的 Codex 环境。")
+            self.close_button.setText("完成")
+            self.device_button.setEnabled(False)
+            self.completed.emit()
+        elif not self.device and any(
+            term in self.output.lower()
+            for term in (
+                "10013",
+                "10048",
+                "address already in use",
+                "permission denied",
+                "access permissions",
+                "failed to bind",
+            )
+        ):
+            self.log.appendPlainText("\n本地回调端口不可用，正在自动切换设备码登录…")
+            self.status.setText("本地回调端口被系统限制，正在改用设备码登录。")
+            QTimer.singleShot(300, lambda: self.restart(True))
+        else:
+            hint = (
+                "设备码登录未完成。请检查上方官方提示，可重试或检查网络与 ChatGPT 安全设置。"
+                if self.device
+                else "登录未完成，请查看上方错误详情，或改用设备码登录。"
+            )
+            if self.device and ("403" in self.output or "forbidden" in self.output.lower()):
+                hint = "官方设备码接口返回 403，尚未取得设备码。请检查当前网络或代理是否能访问 OpenAI 登录服务，并确认账户允许设备码登录。"
+            self.status.setText(hint + f"（退出码 {code}）")
+            self.close_button.setText("关闭")
+        self.window.refresh_pages()
+
+    def process_error(self, process, error):
+        if process is not self.process or self.canceled:
+            return
+        if error == QProcess.ProcessError.FailedToStart:
+            self.status.setText("无法启动官方登录程序，请检查桌面端安装路径。")
+            self.log.appendPlainText(process.errorString())
+            self.close_button.setText("关闭")
+            self.device_button.setEnabled(True)
+
+    def restart(self, device=True):
+        if not self.isVisible() or self.canceled:
+            return
+        old = self.process
+        if old and old.state() != QProcess.ProcessState.NotRunning:
+            self.process = None
+            old.kill()
+            old.finished.connect(
+                lambda *_: self.start(device) if self.isVisible() and not self.canceled else None
+            )
+        else:
+            self.start(device)
+
+    def open_url(self):
+        if self.login_url:
+            QDesktopServices.openUrl(QUrl(self.login_url))
+
+    def copy_code(self):
+        if self.device_code:
+            QApplication.clipboard().setText(self.device_code)
+            self.status.setText("设备码已复制。请在官方页面输入后，回到这里等待授权完成。")
+
+    def reject(self):
+        self.canceled = True
+        process = self.process
+        if process and process.state() != QProcess.ProcessState.NotRunning:
+            process.kill()
+        super().reject()
+
+
+class Window(QMainWindow):
+    def __init__(self, store: Store | None = None, probe: bool = True):
+        super().__init__()
+        self.store = store or Store()
+        self.installation: Installation | None = None
+        self.processes: list[dict] = []
+        self.process_unknown = False
+        self.jobs = set()
+        self.login_dialogs = {}
+        self.launch_process = None
+        self.launch_profile = ""
+        self.launch_busy = False
+        self.probe_busy = False
+        self.page_index = 0
+        self.filter_kind = "all"
+        self.setWindowTitle("Codex Switcher")
+        self.setWindowIcon(app_icon())
+        self.resize(1240, 840)
+        self.setMinimumSize(1020, 700)
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        self.sidebar = self.build_sidebar()
+        root.addWidget(self.sidebar)
+        right = QVBoxLayout()
+        right.setSpacing(0)
+        self.stack = QStackedWidget()
+        right.addWidget(self.stack, 1)
+        footer = QHBoxLayout()
+        footer.setContentsMargins(34, 12, 34, 16)
+        self.toast = label("档案中的 API Key 使用 Windows 系统加密保护", "Small")
+        footer.addWidget(self.toast, 1)
+        footer.addWidget(label("LOCAL FIRST    /    v" + __version__, "Small"))
+        right.addLayout(footer)
+        root.addLayout(right, 1)
+        self.toast_timer = QTimer(self)
+        self.toast_timer.setSingleShot(True)
+        self.toast_timer.timeout.connect(
+            lambda: self.toast.setText("档案中的 API Key 使用 Windows 系统加密保护")
+        )
+        self.refresh_pages()
+        self.timer = QTimer(self)
+        self.timer.setInterval(6000)
+        self.timer.timeout.connect(self.poll)
+        if probe:
+            self.scan()
+            self.poll()
+            self.timer.start()
+
+    def build_sidebar(self) -> QWidget:
+        sidebar = frame("Sidebar")
+        sidebar.setFixedWidth(224)
+        layout = QVBoxLayout(sidebar)
+        layout.setContentsMargins(18, 27, 18, 22)
+        layout.setSpacing(8)
+        logo = QHBoxLayout()
+        mark = label("")
+        mark.setPixmap(app_icon().pixmap(36, 36))
+        logo.addWidget(mark)
+        logo.addWidget(label("Codex Switcher", "Brand"))
+        layout.addLayout(logo)
+        subtitle = label("轻松切换，专注创造。", "Small")
+        subtitle.setContentsMargins(43, 1, 0, 0)
+        layout.addWidget(subtitle)
+        layout.addSpacing(39)
+        layout.addWidget(label("  WORKSPACE", "Eyebrow"))
+        layout.addSpacing(6)
+        self.nav = QButtonGroup(self)
+        for index, (title, symbol) in enumerate(
+            (("工作台", "grid"), ("账户档案", "users"), ("应用设置", "sliders"))
+        ):
+            item = button(title, None, "Nav", symbol, "#8b87a0")
+            item.setCheckable(True)
+            item.setChecked(index == 0)
+            self.nav.addButton(item, index)
+            layout.addWidget(item)
+        self.nav.idClicked.connect(self.navigate)
+        layout.addStretch()
+        card = frame("SidebarStatus")
+        status_layout = QVBoxLayout(card)
+        status_layout.setContentsMargins(14, 15, 14, 15)
+        status_layout.setSpacing(8)
+        status_layout.addWidget(label("桌面端状态", "Small"))
+        self.status_label = label("●  正在检测…")
+        self.status_label.setStyleSheet("color: #748094; font-size: 12px;")
+        status_layout.addWidget(self.status_label)
+        self.version_label = label("寻找本机 Codex 安装", "Small", True)
+        status_layout.addWidget(self.version_label)
+        layout.addWidget(card)
+        layout.addSpacing(7)
+        local = QHBoxLayout()
+        lock = label("")
+        lock.setPixmap(icon("shield", "#858b9a", 14).pixmap(14, 14))
+        local.addWidget(lock)
+        local.addWidget(label("账户配置保存在本机", "Small"))
+        local.addStretch()
+        layout.addLayout(local)
+        return sidebar
+
+    def navigate(self, index: int):
+        self.page_index = index
+        self.stack.setCurrentIndex(index)
+        self.nav.button(index).setChecked(True)
+
+    def work(self, function, done, failed=None):
+        task = Task(function)
+        self.jobs.add(task)
+
+        def on_done(value):
+            try:
+                done(value)
+            finally:
+                self.jobs.discard(task)
+
+        def on_failed(text, error):
+            try:
+                if failed:
+                    failed(text, error)
+                else:
+                    self.error(text)
+            finally:
+                self.jobs.discard(task)
+
+        task.signals.done.connect(on_done)
+        task.signals.failed.connect(on_failed)
+        QThreadPool.globalInstance().start(task)
+
+    def message(self, text: str):
+        self.toast.setText(text)
+        self.toast_timer.start(7000)
+
+    def error(self, text: str):
+        QMessageBox.information(self, "Codex Switcher", text)
+
+    def scan(self):
+        self.work(
+            lambda: discover_installation(self.store.data.get("desktop_path", "")), self.scanned
+        )
+
+    def scanned(self, installation):
+        self.installation = installation
+        self.version_label.setText(
+            "版本 " + installation.version if installation else "未找到安装，请在设置中选择"
+        )
+        self.refresh_pages()
+
+    def poll(self):
+        if self.probe_busy:
+            return
+        self.probe_busy = True
+        self.work(desktop_processes, self.polled, self.poll_failed)
+
+    def polled(self, processes):
+        self.probe_busy = False
+        self.process_unknown = False
+        changed = bool(processes) != bool(self.processes)
+        self.processes = processes
+        self.status_label.setText("●  桌面端运行中" if processes else "●  桌面端已退出")
+        self.status_label.setStyleSheet(
+            "color: #3c8662; font-size: 12px;" if processes else "color: #748094; font-size: 12px;"
+        )
+        if changed:
+            self.refresh_pages()
+
+    def poll_failed(self, text, _error=None):
+        self.probe_busy = False
+        self.process_unknown = True
+        self.status_label.setText("●  进程状态未知")
+        self.message(text)
+
+    def refresh_pages(self):
+        while self.stack.count():
+            old = self.stack.widget(0)
+            self.stack.removeWidget(old)
+            old.deleteLater()
+        self.stack.addWidget(self.build_accounts(overview=True))
+        self.stack.addWidget(self.build_accounts(overview=False))
+        self.stack.addWidget(self.build_settings())
+        self.stack.setCurrentIndex(self.page_index)
+
+    def build_accounts(self, overview: bool) -> QWidget:
+        content = QWidget()
+        layout = page_layout(content)
+        head = QHBoxLayout()
+        titles = QVBoxLayout()
+        titles.setSpacing(8)
+        titles.addWidget(
+            label("YOUR PERSONAL CONTROL ROOM" if overview else "ACCOUNT LIBRARY", "Eyebrow")
+        )
+        titles.addWidget(
+            label("你的 Codex，随时就绪。" if overview else "管理你的账户档案", "PageTitle")
+        )
+        titles.addWidget(
+            label(
+                (
+                    "为每一次工作，选择合适的账户。"
+                    if overview
+                    else "一个地方，管理官方登录与自定义 API。"
+                ),
+                "Muted",
+            )
+        )
+        head.addLayout(titles, 1)
+        actions = QVBoxLayout()
+        row = QHBoxLayout()
+        row.addWidget(button("导入配置", self.import_profile, "Ghost", "download"))
+        row.addWidget(button("添加账户", self.add_profile, "Primary", "plus", "#66509c"))
+        actions.addLayout(row)
+        actions.addStretch()
+        head.addLayout(actions)
+        layout.addLayout(head)
+        if overview:
+            layout.addWidget(self.build_hero())
+        section = QHBoxLayout()
+        section.addWidget(label("账户工作台" if overview else "全部账户", "SectionTitle"))
+        section.addWidget(badge(f"{len(self.store.profiles):02d}", "gray"))
+        section.addStretch()
+        filters = QButtonGroup(content)
+        for kind, text in (("all", "全部"), ("chatgpt", "ChatGPT"), ("api", "API Key")):
+            item = button(text, lambda checked=False, k=kind: self.set_filter(k), "Filter")
+            item.setCheckable(True)
+            item.setChecked(self.filter_kind == kind)
+            filters.addButton(item)
+            section.addWidget(item)
+        layout.addLayout(section)
+        profiles = [p for p in self.store.profiles if self.filter_kind in ("all", p["kind"])]
+        for p in profiles:
+            layout.addWidget(self.build_card(p))
+        if not profiles:
+            empty = frame()
+            el = QVBoxLayout(empty)
+            el.setContentsMargins(30, 36, 30, 36)
+            el.addWidget(label("还没有这个类型的账户", "SectionTitle"))
+            el.addWidget(label("添加一个账户，或从现有 config.toml 导入配置。", "Muted"))
+            layout.addWidget(empty)
+        if overview:
+            welcome = frame("ImportCard")
+            row = QHBoxLayout(welcome)
+            row.setContentsMargins(20, 18, 20, 18)
+            symbol = label("")
+            symbol.setPixmap(icon("download", "#8c89ab", 24).pixmap(24, 24))
+            row.addWidget(symbol)
+            text = QVBoxLayout()
+            text.setSpacing(6)
+            text.addWidget(label("已经配置过 Codex？"))
+            text.addWidget(label("导入当前 API 地址、模型和密钥，保留原有配置。", "Small", True))
+            row.addLayout(text, 1)
+            row.addWidget(button("一键导入", self.import_current_profile, "Quiet", "arrow"))
+            layout.addWidget(welcome)
+        layout.addStretch()
+        return scroll(content)
+
+    def build_hero(self) -> QWidget:
+        hero = frame("Hero")
+        layout = QVBoxLayout(hero)
+        layout.setContentsMargins(26, 24, 26, 23)
+        layout.setSpacing(20)
+        p = self.store.selected
+        if p is None:
+            layout.addWidget(label("先添加你的第一个账户", "HeroTitle"))
+            layout.addWidget(label("从官方登录开始，或连接自己的 API 服务。", "Muted"))
+            return hero
+        top = QHBoxLayout()
+        left = QVBoxLayout()
+        left.setSpacing(12)
+        left.addWidget(badge("已选择 · 下次启动使用", "purple"))
+        title = QHBoxLayout()
+        mark = label("")
+        mark.setPixmap(
+            icon("spark" if p["kind"] == "chatgpt" else "key", "#8b77bd", 28).pixmap(28, 28)
+        )
+        title.addWidget(mark)
+        name = label(p["name"], "HeroTitle")
+        name.setWordWrap(True)
+        title.addWidget(name, 1)
+        left.addLayout(title)
+        sub = (
+            "使用你的 ChatGPT 账户与套餐"
+            if p["kind"] == "chatgpt"
+            else p.get("base_url", "尚未填写接口地址")
+        )
+        left.addWidget(label(sub, "Muted", True))
+        top.addLayout(left, 1)
+        controls = QVBoxLayout()
+        controls.addStretch()
+        text = "启动 Codex" if not self.processes else "重启并切换账户"
+        self.launch_button = button(
+            "正在退出并启动…" if self.launch_busy else text,
+            self.launch,
+            "Launch",
+            "arrow",
+            "#ffffff",
+        )
+        self.launch_button.setEnabled(not self.launch_busy)
+        controls.addWidget(self.launch_button)
+        if self.processes:
+            quit_button = button("仅退出 Codex", self.quit_desktop, "Ghost", "logout")
+            quit_button.setToolTip("请求 Codex 正常退出，不会重新启动")
+            controls.addWidget(quit_button)
+        if p["kind"] == "chatgpt":
+            login = button(
+                "查看登录进度" if p["id"] in self.login_dialogs else "登录 ChatGPT",
+                self.login,
+                "Ghost",
+                "external",
+            )
+            controls.addWidget(login)
+        else:
+            controls.addWidget(button("编辑配置", lambda: self.edit_profile(p), "Ghost", "sliders"))
+        top.addLayout(controls)
+        layout.addLayout(top)
+        layout.addWidget(frame("Divider"))
+        facts = QHBoxLayout()
+        status, text = self.profile_status(p)
+        for title, value in (
+            ("模型", p.get("model") or "官方默认"),
+            ("认证状态", text),
+            ("推理强度", p.get("effort", "high").upper()),
+        ):
+            col = QVBoxLayout()
+            col.setSpacing(6)
+            col.addWidget(label(title, "Small"))
+            value_label = label(value, "StatValue", True)
+            col.addWidget(value_label)
+            facts.addLayout(col, 1)
+        layout.addLayout(facts)
+        return hero
+
+    def profile_status(self, p: dict) -> tuple[str, str]:
+        if p["kind"] == "chatgpt":
+            status = auth_status(self.store.home(p))
+            if status[0] != "ready" and self.store.can_activate_chatgpt(p):
+                return "ready", "官方登录已保存，启动时应用"
+            return status
+        if not p.get("api_key"):
+            return "pending", "待填写密钥"
+        if p.get("last_test") == "ok":
+            return "ready", "模型列表可访问"
+        if p.get("last_test") == "error":
+            return "error", "接口测试失败"
+        return "ready", "密钥已保存"
+
+    def build_card(self, p: dict) -> QWidget:
+        selected = self.store.data.get("selected") == p["id"]
+        card = frame()
+        card.setProperty("selected", selected)
+        row = QHBoxLayout(card)
+        row.setContentsMargins(20, 18, 18, 18)
+        row.setSpacing(16)
+        mark = label("")
+        mark.setFixedSize(46, 46)
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mark.setStyleSheet(
+            "background: #f1edfb; border-radius: 12px;"
+            if p["kind"] == "chatgpt"
+            else "background: #eaf5ef; border-radius: 12px;"
+        )
+        mark.setPixmap(
+            icon(
+                "spark" if p["kind"] == "chatgpt" else "key",
+                "#8c78c1" if p["kind"] == "chatgpt" else "#458568",
+                23,
+            ).pixmap(23, 23)
+        )
+        row.addWidget(mark)
+        info = QVBoxLayout()
+        info.setSpacing(9)
+        title = QHBoxLayout()
+        name = label(p["name"])
+        name.setWordWrap(True)
+        name.setStyleSheet("font-size: 14px; font-weight: 600;")
+        title.addWidget(name)
+        title.addWidget(badge("ChatGPT" if p["kind"] == "chatgpt" else "API Key", "gray"))
+        title.addStretch()
+        info.addLayout(title)
+        code, text = self.profile_status(p)
+        model = p.get("model") or ("官方默认模型" if p["kind"] == "chatgpt" else "待填写模型")
+        sub = f"{model}   ·   {text}"
+        info.addWidget(label(sub, "Small", True))
+        row.addLayout(info, 1)
+        select = button(
+            "已选择" if selected else "选择账户",
+            lambda: self.select(p["id"]),
+            "Selected" if selected else "Ghost",
+            "check" if selected else "",
+        )
+        select.setEnabled(not selected)
+        row.addWidget(select)
+        more = button("", lambda: self.menu(p, more), "Quiet", "more")
+        more.setFixedWidth(34)
+        more.setToolTip("编辑、打开目录或移除账户")
+        more.setAccessibleName("管理 " + p["name"])
+        row.addWidget(more)
+        return card
+
+    def set_filter(self, kind):
+        self.filter_kind = kind
+        self.refresh_pages()
+
+    def select(self, profile_id):
+        try:
+            self.store.select(profile_id)
+            self.refresh_pages()
+            self.message("已选择账户。下次从这里启动 Codex 时生效。")
+        except (SwitcherError, OSError):
+            self.error("账户选择未保存，请检查本地数据目录。")
+
+    def add_profile(self):
+        self.edit_profile(make_profile(), new=True)
+
+    def edit_profile(self, profile, new=False):
+        dialog = ProfileDialog(self, profile, new)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.refresh_pages()
+            self.message("账户已保存，原有 Codex 全局配置未修改。")
+
+    def import_current_profile(self):
+        self.do_import(None)
+
+    def import_profile(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择 Codex 配置文件",
+            str(Path.home() / ".codex" / "config.toml"),
+            "TOML 配置 (*.toml)",
+        )
+        if path:
+            self.do_import(Path(path))
+
+    def do_import(self, path):
+        try:
+            profile = import_current(path, home=self.store.codex_home())
+            self.edit_profile(profile, new=True)
+        except SwitcherError as exc:
+            self.error(str(exc))
+
+    def menu(self, profile, anchor):
+        menu = QMenu(self)
+        menu.addAction(icon("sliders"), "编辑账户", lambda: self.edit_profile(profile))
+        menu.addAction(icon("folder"), "打开账户目录", lambda: self.open_profile_dir(profile))
+        menu.addSeparator()
+        menu.addAction("从列表移除", lambda: self.remove_profile(profile))
+        menu.exec(anchor.mapToGlobal(anchor.rect().bottomRight()))
+
+    def open_profile_dir(self, profile):
+        try:
+            path = self.store.profile_dir(profile)
+            path.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        except OSError:
+            self.error("无法打开账户目录。")
+
+    def remove_profile(self, profile):
+        box = QMessageBox(self)
+        box.setWindowTitle("移除账户")
+        box.setText("从列表移除「" + profile["name"] + "」？")
+        box.setInformativeText("本地会话和登录文件会保留在账户目录中。")
+        remove = box.addButton("移除", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() == remove:
+            try:
+                self.store.remove(profile["id"])
+                self.refresh_pages()
+                self.message("账户已从列表移除，本地文件已保留。")
+            except OSError:
+                self.error("移除失败，请检查数据目录权限。")
+
+    def launch(self):
+        p = copy.deepcopy(self.store.selected)
+        if self.login_dialogs:
+            self.message("请先完成登录并关闭登录窗口。")
+            return
+        if not p or self.launch_busy:
+            return
+        if not self.installation:
+            self.navigate(2)
+            self.error("未找到 Codex 桌面端，请在应用设置中选择可执行文件。")
+            return
+        if p["kind"] == "api" and auth_status(self.store.codex_home())[0] == "ready":
+            choice = QMessageBox.question(
+                self,
+                "覆盖当前官方登录",
+                "切换会将 API Key 以明文写入共享 auth.json，覆盖当前官方登录。下次切回时可能需要重新授权。继续吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if choice != QMessageBox.StandardButton.Yes:
+                return
+        self.launch_busy = True
+        self.message("正在请求桌面端退出，退出完成后将自动切换账户并启动…")
+        self.refresh_pages()
+
+        def done(process):
+            self.launch_busy = False
+            self.launch_process = process
+            self.launch_profile = p["id"]
+            self.message("已发出启动请求，正在检查桌面端…")
+            self.refresh_pages()
+            QTimer.singleShot(3500, self.check_launch)
+
+        def failed(text, error=None):
+            self.launch_busy = False
+            self.refresh_pages()
+            if isinstance(error, DesktopExitTimeout):
+                choice = QMessageBox.question(
+                    self,
+                    "ChatGPT 仍在后台运行",
+                    "Codex 只关闭了窗口，进程仍留在托盘中。\n\n强制结束 ChatGPT 进程可能中断正在运行的任务。确定强制退出并切换账户吗？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if choice == QMessageBox.StandardButton.Yes:
+                    self.launch_busy = True
+                    self.message("已确认强制退出，正在关闭 ChatGPT…")
+                    self.work(
+                        lambda: self.force_launch(p),
+                        done,
+                        lambda message, _: self.launch_failed(message),
+                    )
+                else:
+                    self.message("已取消切换，ChatGPT 和配置均保持原样。")
+                return
+            self.error(text)
+
+        self.work(lambda: launch_desktop(self.store, p, self.installation), done, failed)
+
+    def force_launch(self, profile):
+        force_exit_desktop(self.installation)
+        return launch_desktop(self.store, profile, self.installation)
+
+    def launch_failed(self, text):
+        self.launch_busy = False
+        self.refresh_pages()
+        self.error(text)
+
+    def check_launch(self):
+        if self.launch_process and self.launch_process.poll() not in (None, 0):
+            self.error("桌面端进程已退出。请检查安装路径并尝试从开始菜单打开。")
+        else:
+            self.message("启动请求已完成；请在打开的官方窗口中确认账户与模型。")
+        self.poll()
+
+    def quit_desktop(self):
+        if not self.installation or not self.processes:
+            return
+        self.message("正在请求 Codex 正常退出…")
+
+        def done(_):
+            self.processes = []
+            self.status_label.setText("●  桌面端已退出")
+            self.status_label.setStyleSheet("color: #748094; font-size: 12px;")
+            self.refresh_pages()
+            self.message("Codex 已退出，没有重新启动。")
+
+        def failed(text, error=None):
+            if isinstance(error, DesktopExitTimeout):
+                choice = QMessageBox.question(
+                    self,
+                    "ChatGPT 仍在后台运行",
+                    "Codex 只关闭了窗口，进程仍留在托盘中。\n\n强制结束 ChatGPT 进程可能中断正在运行的任务。确定强制退出吗？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if choice == QMessageBox.StandardButton.Yes:
+                    self.work(
+                        lambda: force_exit_desktop(self.installation),
+                        done,
+                        lambda message, _: self.error(message),
+                    )
+                else:
+                    self.message("已取消退出，ChatGPT 仍在运行。")
+                return
+            self.error(text)
+
+        self.work(lambda: request_desktop_exit(self.installation), done, failed)
+
+    def login(self):
+        if self.launch_busy:
+            self.message("正在切换账户，请稍后登录。")
+            return
+        if self.login_dialogs:
+            existing = next(iter(self.login_dialogs.values()))
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            return
+        profile = copy.deepcopy(self.store.selected)
+        if not profile:
+            return
+        if not self.installation:
+            self.error("请先在应用设置中指定 Codex 桌面端。")
+            return
+        dialog = LoginDialog(self, profile)
+        self.login_dialogs[profile["id"]] = dialog
+        dialog.completed.connect(
+            lambda: self.message("ChatGPT 登录成功，已保存到原来的 Codex 环境。")
+        )
+
+        def closed(_):
+            self.login_dialogs.pop(profile["id"], None)
+            self.refresh_pages()
+
+        dialog.finished.connect(closed)
+        dialog.show()
+        dialog.start()
+        self.refresh_pages()
+
+    def closeEvent(self, event):
+        for dialog in list(self.login_dialogs.values()):
+            dialog.reject()
+        super().closeEvent(event)
+
+    def build_settings(self) -> QWidget:
+        content = QWidget()
+        layout = page_layout(content)
+        layout.addWidget(label("MAKE IT YOURS", "Eyebrow"))
+        layout.addWidget(label("应用设置", "PageTitle"))
+        layout.addWidget(label("连接本机应用，管理你的本地账户环境。", "Muted"))
+        card = frame()
+        body = QVBoxLayout(card)
+        body.setContentsMargins(24, 23, 24, 23)
+        body.setSpacing(14)
+        body.addWidget(label("Codex 桌面端", "SectionTitle"))
+        body.addWidget(
+            label("支持自动发现 Microsoft Store 安装，也可以手动指定应用。", "Muted", True)
+        )
+        row = QHBoxLayout()
+        path = QLineEdit(
+            str(self.installation.desktop)
+            if self.installation
+            else self.store.data.get("desktop_path", "")
+        )
+        path.setReadOnly(True)
+        path.setPlaceholderText("尚未发现安装位置")
+        path.setToolTip(path.text())
+        row.addWidget(path, 1)
+        row.addWidget(button("选择应用", self.choose_executable, "Ghost", "folder"))
+        body.addLayout(row)
+        result = "已找到 Codex 桌面端" if self.installation else "尚未找到 Codex 桌面端"
+        body.addWidget(badge(result, "green" if self.installation else "amber"))
+        auto = QHBoxLayout()
+        auto.addWidget(button("重新自动检测", self.auto_detect, "Ghost", "refresh"))
+        auto.addStretch()
+        body.addLayout(auto)
+        layout.addWidget(card)
+        data_card = frame()
+        body = QVBoxLayout(data_card)
+        body.setContentsMargins(24, 23, 24, 23)
+        body.setSpacing(13)
+        body.addWidget(label("数据与隐私", "SectionTitle"))
+        body.addWidget(
+            label(
+                "档案中的 API Key 由 Windows DPAPI 加密。切换时会覆盖共享的 auth.json，其中可能含明文密钥或登录令牌。请勿分享配置、备份或登录截图。",
+                "Muted",
+                True,
+            )
+        )
+        entry = QLineEdit(str(self.store.codex_home()))
+        entry.setReadOnly(True)
+        entry.setToolTip("所有账户共用的原始 Codex 工作环境")
+        body.addWidget(entry)
+        body.addWidget(
+            label(
+                "这是原来的 Codex 工作环境。所有账户共用其中的配置、桌面数据、插件和历史记录；切换只更新当前 Provider 或认证方式。",
+                "Small",
+                True,
+            )
+        )
+        row = QHBoxLayout()
+        row.addWidget(
+            button(
+                "打开数据目录",
+                lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.store.root))),
+                "Ghost",
+                "folder",
+            )
+        )
+        row.addStretch()
+        body.addLayout(row)
+        layout.addWidget(data_card)
+        policy = frame()
+        body = QVBoxLayout(policy)
+        body.setContentsMargins(24, 23, 24, 23)
+        body.setSpacing(11)
+        body.addWidget(label("账户切换方式", "SectionTitle"))
+        body.addWidget(
+            label("选择账户 → 点击「重启并切换账户」→ 自动退出并重新启动。", "Muted", True)
+        )
+        body.addWidget(
+            label(
+                "所有账户共用原来的工作环境和历史记录。切换前请结束正在执行的任务；工具请求正常退出，若 20 秒内未退出则停止切换并显示提示。",
+                "Small",
+                True,
+            )
+        )
+        layout.addWidget(policy)
+        layout.addStretch()
+        return scroll(content)
+
+    def choose_executable(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 Codex 桌面端应用", "", "桌面端程序 (*.exe)"
+        )
+        if path:
+            self.store.data["desktop_path"] = path
+            try:
+                self.store.save()
+                self.scan()
+            except OSError:
+                self.error("应用路径保存失败。")
+
+    def auto_detect(self):
+        self.store.data["desktop_path"] = ""
+        try:
+            self.store.save()
+            self.scan()
+        except OSError:
+            self.error("设置保存失败。")
+
+
+def run() -> int:
+    app = QApplication(sys.argv)
+    app.setApplicationName("Codex Switcher")
+    app.setOrganizationName("CodexSwitcher")
+    apply_theme(app)
+    try:
+        window = Window()
+    except SwitcherError as exc:
+        QMessageBox.critical(None, "配置读取失败", str(exc))
+        return 1
+    window.show()
+    available = window.screen().availableGeometry()
+    window.resize(
+        min(window.width(), available.width() - 32), min(window.height(), available.height() - 48)
+    )
+    window.move(available.center() - window.rect().center())
+    if sys.platform == "win32":
+        try:
+            dark = ctypes.c_int(0)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(int(window.winId())), 20, ctypes.byref(dark), ctypes.sizeof(dark)
+            )
+        except (OSError, AttributeError):
+            pass
+    return app.exec()

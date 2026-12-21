@@ -1,0 +1,38 @@
+name: Publish release
+on:
+  push:
+    tags:
+      - "v*"
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m unittest discover -s tests -v
+      - run: python tools/verify_ui.py
+      - run: python tools/verify_login.py
+      - run: python tools/source_archive.py
+      - run: python tools/preview.py
+      - name: Build versioned Windows executable
+        shell: pwsh
+        run: $version = "${{ github.ref_name }}"; python -m PyInstaller --noconfirm --clean --onefile --windowed --name "CodexSwitcher-$version" --icon assets/app.ico app.py
+      - name: Prepare stable download name
+        shell: pwsh
+        run: Copy-Item -LiteralPath "dist/CodexSwitcher-${{ github.ref_name }}.exe" -Destination "dist/CodexSwitcher-Windows.exe"
+      - name: Publish Windows app and source
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Codex Switcher ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/CodexSwitcher-Windows.exe
+            dist/CodexSwitcher-source.zip
