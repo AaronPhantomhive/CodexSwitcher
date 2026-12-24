@@ -7,12 +7,18 @@
 > 独立社区项目，与 OpenAI 无隶属关系。切换账户前请结束正在执行的任务，并先阅读[数据与隐私](#数据与隐私)。
 
 <p align="center">
-  <a href="https://github.com/OWNER/REPOSITORY/releases/latest/download/CodexSwitcher-Windows.exe"><strong>下载最新版 Windows 版</strong></a>
+  <a href="https://github.com/AaronPhantomhive/CodexSwitcher/releases/download/v0.1.2/CodexSwitcher-Windows.exe"><strong>下载 v0.1.2 · Windows x64</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/OWNER/REPOSITORY/releases/latest">所有版本与源码</a>
+  <a href="https://github.com/AaronPhantomhive/CodexSwitcher/releases/download/v0.1.2/CodexSwitcher-source.zip">下载源码 ZIP</a>
+  &nbsp; · &nbsp;
+  <a href="https://github.com/AaronPhantomhive/CodexSwitcher/releases">所有版本</a>
 </p>
 
-> 发布说明：上传项目到 GitHub 后，将链接中的 `OWNER/REPOSITORY` 替换为仓库所有者和名称。推送版本标签（例如 `v0.1.7`）会运行检查、构建 Windows EXE，并将 EXE 与源码 ZIP 附在 GitHub Release。仓库目前尚未关联远端，所以上面的下载地址要等仓库名确定后才能使用。
+## v0.1.2 更新内容
+
+- 修复切换账户后，部分历史会话的对话或上下文压缩请求仍发往原服务商的问题。切回 ChatGPT 时会恢复官方认证和默认接口。
+- 工作台区分「已选择」和「当前使用」，可查看最近一次 API 请求的目标主机、模型和响应状态。
+- 保留原有会话历史。用 API 档案继续旧对话前，请确认对话内容适合发送给所选服务商。
 
 ---
 
@@ -41,12 +47,10 @@ Codex Switcher 是 Windows 图形界面小工具，可保存多组 API 配置，
 
 ### Windows 桌面端用户
 
-1. 从上方 Release 下载 Windows EXE。
+1. 安装 Codex 桌面端后，下载上方的 Windows x64 单文件程序，无需安装 Python。
 2. 启动 `CodexSwitcher-Windows.exe`。
 3. 首次运行时，确认设置页识别到正确的 Codex 桌面端和工作目录。
 4. 如果 Windows 显示安全提示，请先确认文件来源和版本，再决定是否运行。
-
-如果当前仓库的 Release 尚未发布，可在 GitHub 仓库的 **Releases** 页面查看构建状态。不要把本地的开发 EXE 当作仓库的正式下载链接。
 
 ### 从源码运行（适合日常开发）
 

@@ -10,6 +10,7 @@ import tempfile
 import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from switcher import __version__
 from switcher.core import Store, child_environment, discover_installation, encrypt_key, make_profile
 from switcher.routing import ALIASES, observe, start_relay
 
@@ -72,7 +73,7 @@ def probe(store, profile, cli, base, threads=None, send=True):
 
     key = "startup"
     try:
-        call("initialize", {"clientInfo": {"name": "codex-switcher-check", "version": "0.1"}})
+        call("initialize", {"clientInfo": {"name": "codex-switcher-check", "version": __version__}})
         config = call("config/read", {"includeLayers": False})["config"]
         assert config["model_provider"] == "openai"
         if not send:

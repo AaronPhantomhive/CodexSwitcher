@@ -59,7 +59,8 @@ class CoreTests(unittest.TestCase):
     def test_profiles_share_the_original_codex_environment(self):
         other = make_profile()
         self.assertEqual(self.store.home(self.api), self.store.home(other))
-        self.assertTrue(self.store.home(other).is_relative_to(self.store.root))
+        # Windows runners can use a short (8.3) path for the temporary directory.
+        self.assertEqual(self.store.home(other), (self.store.root / "codex-home").resolve())
 
     def test_roundtrip_toml_preserves_unmanaged_settings(self):
         home = self.store.prepare(self.api, route=self.route)

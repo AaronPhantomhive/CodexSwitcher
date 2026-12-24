@@ -19,6 +19,7 @@ import uuid
 
 import tomlkit
 
+from . import __version__
 from .routing import LOCAL_URL, TOKEN_PREFIX, Route, configure, route_matches, start_relay
 from .storage import SwitcherError, atomic_write, decrypt_key, encrypt_key
 
@@ -748,7 +749,7 @@ def test_connection(profile: dict) -> tuple[str, str]:
         headers={
             "Authorization": "Bearer " + decrypt_key(profile["api_key"]),
             "Accept": "application/json",
-            "User-Agent": "CodexSwitcher/0.1",
+            "User-Agent": f"CodexSwitcher/{__version__}",
         },
     )
     try:

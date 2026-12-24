@@ -12,7 +12,7 @@ import time
 exe = (
     Path(sys.argv[1]).resolve()
     if len(sys.argv) > 1
-    else Path(__file__).resolve().parents[1] / "dist" / "CodexSwitcher.exe"
+    else Path(__file__).resolve().parents[1] / "dist" / "CodexSwitcher-Windows.exe"
 )
 assert exe.is_file(), "Build the EXE first"
 user32 = ctypes.WinDLL("user32", use_last_error=True)

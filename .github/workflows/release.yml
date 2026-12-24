@@ -9,6 +9,9 @@ jobs:
   release:
     runs-on: windows-latest
     timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,14 +23,9 @@ jobs:
       - run: python -m unittest discover -s tests -v
       - run: python tools/verify_ui.py
       - run: python tools/verify_login.py
-      - run: python tools/source_archive.py
-      - run: python tools/preview.py
-      - name: Build versioned Windows executable
+      - name: Build Windows executable and source archive
         shell: pwsh
-        run: $version = "${{ github.ref_name }}"; python -m PyInstaller --noconfirm --clean --onefile --windowed --name "CodexSwitcher-$version" --icon assets/app.ico app.py
-      - name: Prepare stable download name
-        shell: pwsh
-        run: Copy-Item -LiteralPath "dist/CodexSwitcher-${{ github.ref_name }}.exe" -Destination "dist/CodexSwitcher-Windows.exe"
+        run: .\tools\build.ps1 -ReleaseTag $env:GITHUB_REF_NAME
       - name: Publish Windows app and source
         uses: softprops/action-gh-release@v2
         with:
