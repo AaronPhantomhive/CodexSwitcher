@@ -9,9 +9,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 import tomlkit
+from switcher.routing import ALIASES, OFFICIAL, Route
+from unittest.mock import Mock
 from switcher.core import (
     Installation,
-    KEY_ENV,
     Store,
     SwitcherError,
     auth_status,
@@ -33,6 +34,12 @@ class CoreTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.store = Store(self.root / "switcher")
+        self.route = Route("http://127.0.0.1:9/switcher/" + "a" * 32 + "/v1", "cs-local-test")
+        relay = patch(
+            "switcher.core.start_relay", return_value=(self.route, Mock(poll=lambda: None))
+        )
+        relay.start()
+        self.addCleanup(relay.stop)
         self.api = make_profile("api", '测试 "API"\\配置')
         self.api.update(model='model-"test"', api_key=encrypt_key("sk-unit-test-not-real"))
 
@@ -55,7 +62,7 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(self.store.home(other).is_relative_to(self.store.root))
 
     def test_roundtrip_toml_preserves_unmanaged_settings(self):
-        home = self.store.prepare(self.api)
+        home = self.store.prepare(self.api, route=self.route)
         path = home / "config.toml"
         original = (
             path.read_text(encoding="utf-8")
@@ -63,21 +70,23 @@ class CoreTests(unittest.TestCase):
         )
         path.write_text(original, encoding="utf-8")
         self.api["model"] = "a-new-model"
-        self.store.prepare(self.api)
+        self.store.prepare(self.api, route=self.route)
         raw = path.read_text(encoding="utf-8")
         config = tomlkit.parse(raw)
         self.assertTrue(config["features"]["example_feature"])
         self.assertIn("# user settings", raw)
-        self.assertEqual(config["model_providers"]["switcher_api"]["name"], self.api["name"])
-        self.assertEqual(config["model_providers"]["switcher_api"]["env_key"], KEY_ENV)
-        self.assertFalse(config["model_providers"]["switcher_api"]["requires_openai_auth"])
+        self.assertEqual(config["model_provider"], "openai")
+        self.assertEqual(config["openai_base_url"], self.route.url)
+        for alias in ALIASES:
+            self.assertEqual(config["model_providers"][alias]["base_url"], self.route.url)
+            self.assertNotIn("env_key", config["model_providers"][alias])
         self.assertNotIn("sk-unit-test-not-real", raw)
         self.assertEqual((home / "config.toml.bak").read_text(encoding="utf-8"), original)
 
     def test_invalid_profile_does_not_write_config(self):
         self.api["model"] = ""
         with self.assertRaises(SwitcherError):
-            self.store.prepare(self.api)
+            self.store.prepare(self.api, route=self.route)
         self.assertFalse(self.store.home(self.api).exists())
 
     def test_switch_applies_both_credentials_and_preserves_shared_history(self):
@@ -93,11 +102,9 @@ class CoreTests(unittest.TestCase):
         legacy_auth = self.store.legacy_home(official) / "auth.json"
         legacy_auth.parent.mkdir(parents=True)
         legacy_auth.write_bytes(credentials)
-        self.store.prepare(self.api)
+        self.store.prepare(self.api, route=self.route)
         api_auth = json.loads((home / "auth.json").read_text(encoding="utf-8"))
-        self.assertEqual(
-            api_auth, {"auth_mode": "apikey", "OPENAI_API_KEY": "sk-unit-test-not-real"}
-        )
+        self.assertEqual(api_auth, self.route.auth)
         self.store.prepare(official)
         self.assertEqual(
             (self.store.root / "original-config.toml").read_text(encoding="utf-8"), original
@@ -117,12 +124,78 @@ class CoreTests(unittest.TestCase):
         (home / "auth.json").write_text(
             '{"auth_mode":"chatgpt","tokens":{"access_token":"unit-test"}}', encoding="utf-8"
         )
+        config_path = home / "config.toml"
+        config_path.write_text(
+            'model_provider = "switcher_api"\n[model_providers.openai]\n'
+            'base_url = "https://proxy.example/v1"\nenv_key = "TEST_KEY"\n',
+            encoding="utf-8",
+        )
         config = tomlkit.parse(
             (self.store.prepare(profile) / "config.toml").read_text(encoding="utf-8")
         )
         self.assertEqual(config["cli_auth_credentials_store"], "file")
         self.assertEqual(config["model_provider"], "openai")
         self.assertNotIn("model", config)
+        self.assertNotIn("openai", config.get("model_providers", {}))
+        self.assertEqual(self.store.official_provider_override(), "")
+
+    def test_chatgpt_clears_case_variants_even_when_default_is_already_official(self):
+        home = self.store.codex_home()
+        home.mkdir()
+        path = home / "config.toml"
+        auth = home / "auth.json"
+        original_auth = b'{"auth_mode":"chatgpt","tokens":{"access_token":"dummy"}}'
+        auth.write_bytes(original_auth)
+        for aliases in (["OpenAI"], ["OPENAI", "opEnAi", "openai"]):
+            with self.subTest(aliases=aliases):
+                original = (
+                    'model_provider = "openai"\n'
+                    + "".join(
+                        f'[model_providers.{key}]\nbase_url="https://proxy.example"\n'
+                        'requires_openai_auth=true\nexperimental_bearer_token="test-only"\n'
+                        for key in aliases
+                    )
+                    + '[model_providers.other]\nbase_url="https://other.example"\n'
+                )
+                path.write_text(original, encoding="utf-8")
+                warning = self.store.official_provider_override()
+                self.assertTrue(warning)
+                self.assertNotIn("proxy.example", warning)
+                self.store.prepare(make_profile("chatgpt"))
+                data = tomlkit.parse(path.read_text(encoding="utf-8"))
+                self.assertEqual(data["model_provider"], "openai")
+                self.assertIn("other", data["model_providers"])
+                for key in (set(aliases) | set(ALIASES)) - {"openai"}:
+                    self.assertEqual(data["model_providers"][key], OFFICIAL)
+                self.assertNotIn("openai", data["model_providers"])
+                self.assertEqual(auth.read_bytes(), original_auth)
+                self.assertFalse(self.store.official_provider_override())
+                self.assertEqual((home / "config.toml.bak").read_text(encoding="utf-8"), original)
+
+    def test_chatgpt_login_clears_root_endpoint_override(self):
+        home = self.store.codex_home()
+        home.mkdir()
+        path = home / "config.toml"
+        path.write_text('openai_base_url="https://proxy.example"\n', encoding="utf-8")
+        self.assertTrue(self.store.official_provider_override())
+        self.store.prepare(make_profile("chatgpt"), apply_auth=False)
+        self.assertNotIn("openai_base_url", tomlkit.parse(path.read_text(encoding="utf-8")))
+        self.assertFalse(self.store.official_provider_override())
+
+    def test_launch_aborts_if_official_config_cannot_be_verified(self):
+        desktop = self.root / "ChatGPT.exe"
+        desktop.touch()
+        home = self.store.codex_home()
+        home.mkdir()
+        (home / "auth.json").write_text('{"tokens":{"access_token":"dummy"}}')
+        with patch("switcher.core.exit_desktop"), patch.object(
+            self.store, "official_provider_override", return_value="conflict"
+        ), patch("switcher.core.subprocess.Popen") as spawn:
+            with self.assertRaises(SwitcherError):
+                launch_desktop(
+                    self.store, make_profile("chatgpt"), Installation(desktop, None, "test", True)
+                )
+            spawn.assert_not_called()
 
     def test_store_crud_and_invalid_state_not_overwritten(self):
         self.store.put(self.api)
@@ -159,7 +232,7 @@ class CoreTests(unittest.TestCase):
             },
         ):
             env = child_environment(self.store, self.api)
-            self.assertEqual(env[KEY_ENV], "sk-unit-test-not-real")
+            self.assertNotIn("sk-unit-test-not-real", env.values())
             self.assertEqual(env["CODEX_HOME"], str(self.store.home(self.api)))
             self.assertNotIn("CODEX_ELECTRON_USER_DATA_PATH", env)
             for name in (
@@ -170,7 +243,7 @@ class CoreTests(unittest.TestCase):
             ):
                 self.assertNotIn(name, env)
             official = child_environment(self.store, make_profile("chatgpt"))
-            self.assertNotIn(KEY_ENV, official)
+            self.assertNotIn("CODEX_SWITCHER_API_KEY", official)
 
     def test_launch_blocked_before_write_when_desktop_running(self):
         desktop = self.root / "ChatGPT.exe"
@@ -195,7 +268,7 @@ class CoreTests(unittest.TestCase):
             args, kwargs = popen.call_args
             self.assertEqual(args[0], [str(install.desktop)])
             self.assertNotIn("sk-unit-test-not-real", repr(args))
-            self.assertEqual(kwargs["env"][KEY_ENV], "sk-unit-test-not-real")
+            self.assertNotIn("sk-unit-test-not-real", kwargs["env"].values())
 
     def test_exit_waits_for_all_processes_without_forcing(self):
         desktop = self.root / "ChatGPT.exe"
@@ -290,7 +363,7 @@ class CoreTests(unittest.TestCase):
             args, kwargs = popen.call_args
             self.assertEqual(args[0], ["codex.exe", "login"])
             self.assertEqual(kwargs["env"]["CODEX_HOME"], str(self.store.home(profile)))
-            self.assertNotIn(KEY_ENV, kwargs["env"])
+            self.assertNotIn("CODEX_SWITCHER_API_KEY", kwargs["env"])
             self.assertEqual(kwargs["stdout"], subprocess.PIPE)
             self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
             self.assertEqual(kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)

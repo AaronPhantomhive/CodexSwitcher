@@ -56,6 +56,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
+from .routing import Observation, observe
 from .core import (
     DesktopExitTimeout,
     Installation,
@@ -97,7 +98,7 @@ QFrame#Card { background: #ffffff; border: 1px solid #e4e7ee; border-radius: 14p
 QFrame#Card[selected='true'] { background: #fbfaff; border: 1px solid #b9a9e5; }
 QFrame#Hero { background: #ffffff; border: 1px solid #e3deee; border-radius: 18px; }
 QFrame#ImportCard { background: #fcfcfd; border: 1px dashed #dfe3eb; border-radius: 14px; }
-QFrame#Divider { background: #eeedf3; max-height: 1px; border: none; }
+QFrame#Divider { background: #eeedf3; min-height: 1px; max-height: 1px; border: none; }
 QFrame#SidebarStatus { background: #ffffff; border: 1px solid #e7eaf0; border-radius: 12px; }
 QPushButton { background: #ffffff; color: #4b5363; border: 1px solid #dde2ea; border-radius: 8px; padding: 10px 16px; font-weight: 500; }
 QPushButton:hover { background: #f5f6fa; border-color: #c7ceda; }
@@ -111,6 +112,11 @@ QPushButton#Launch { background: #7c65b8; border-color: #7c65b8; color: #ffffff;
 QPushButton#Launch:hover { background: #6c55a8; border-color: #6c55a8; }
 QPushButton#Launch:pressed { background: #5e4897; }
 QPushButton#Ghost { background: transparent; border: 1px solid #e0e4ec; }
+QPushButton#AccountAction { background: transparent; color: #7258a8; border: none; padding: 6px 8px; }
+QPushButton#AccountAction:hover { background: #f4f1fb; }
+QPushButton#ProfileAction { background: #f8f6fd; color: #7055a2; border: 1px solid #e8e1f5; padding: 7px 12px; }
+QPushButton#ProfileAction:hover { background: #f0ebfb; border-color: #d6caee; }
+QPushButton#ProfileAction:disabled { color: #969dac; background: #f6f7fa; border-color: #e8ebf0; }
 QPushButton#Quiet { background: transparent; border: none; color: #707989; padding: 8px; }
 QPushButton#Quiet:hover { background: #f2f4f8; color: #4c5365; }
 QPushButton#Nav { background: transparent; color: #697284; border: none; text-align: left; padding: 13px 16px; border-radius: 9px; }
@@ -297,12 +303,17 @@ class Task(QRunnable):
 
 
 class ProfileDialog(QDialog):
-    def __init__(self, window: "Window", profile: dict, new: bool = False):
+    def __init__(self, window: "Window", profile: dict, new: bool = False, source: str = ""):
         super().__init__(window)
         self.window = window
         self.profile = copy.deepcopy(profile)
         self.new = new
-        self.setWindowTitle("新增账户" if new else "编辑账户")
+        heading = "添加账户" if new else "编辑账户"
+        hint = "在 API Key 接口和 ChatGPT 官方登录之间自由选择。"
+        if source:
+            heading = "确认导入配置"
+            hint = f"已从{source}预填可用字段。核对后保存为新档案，原配置保持不变。"
+        self.setWindowTitle(heading)
         self.resize(610, 740)
         self.setMinimumSize(540, 580)
         outer = QVBoxLayout(self)
@@ -311,8 +322,8 @@ class ProfileDialog(QDialog):
         layout = QVBoxLayout(content)
         layout.setContentsMargins(28, 26, 28, 16)
         layout.setSpacing(15)
-        layout.addWidget(label("添加一个新环境" if new else "让配置适合你的工作", "SectionTitle"))
-        layout.addWidget(label("在 API Key 接口和 ChatGPT 官方登录之间自由选择。", "Muted", True))
+        layout.addWidget(label(heading, "SectionTitle"))
+        layout.addWidget(label(hint, "Muted", True))
         type_row = QHBoxLayout()
         self.types = QButtonGroup(self)
         for index, (text, kind, symbol) in enumerate(
@@ -340,9 +351,7 @@ class ProfileDialog(QDialog):
             saved_key = ""
         self.original_key = saved_key
         self.tested = None
-        self.key = self.field(
-            api_layout, "API Key", saved_key, "档案加密保存，切换后共享 auth.json 包含明文密钥"
-        )
+        self.key = self.field(api_layout, "API Key", saved_key, "加密保存，真实密钥仅用于所填接口")
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
         reveal = QAction(icon("eye"), "显示 / 隐藏密钥", self)
         reveal.setCheckable(True)
@@ -449,6 +458,8 @@ class ProfileDialog(QDialog):
             and not self.key.isModified()
         ):
             raise SwitcherError("API 地址已更改，请重新输入对应的密钥，或清空密钥后保存。")
+        if self.key.text().strip() != self.original_key or self.key.isModified():
+            profile.pop("key_endpoint", None)
         profile["api_key"] = (
             encrypt_key(self.key.text().strip()) if profile["kind"] == "api" else ""
         )
@@ -701,12 +712,14 @@ class Window(QMainWindow):
         self.store = store or Store()
         self.installation: Installation | None = None
         self.processes: list[dict] = []
+        self.route = Observation()
         self.process_unknown = False
         self.jobs = set()
         self.login_dialogs = {}
         self.launch_process = None
         self.launch_profile = ""
         self.launch_busy = False
+        self.quit_busy = False
         self.probe_busy = False
         self.page_index = 0
         self.filter_kind = "all"
@@ -729,7 +742,6 @@ class Window(QMainWindow):
         footer.setContentsMargins(34, 12, 34, 16)
         self.toast = label("档案中的 API Key 使用 Windows 系统加密保护", "Small")
         footer.addWidget(self.toast, 1)
-        footer.addWidget(label("LOCAL FIRST    /    v" + __version__, "Small"))
         right.addLayout(footer)
         root.addLayout(right, 1)
         self.toast_timer = QTimer(self)
@@ -779,21 +791,31 @@ class Window(QMainWindow):
         status_layout = QVBoxLayout(card)
         status_layout.setContentsMargins(14, 15, 14, 15)
         status_layout.setSpacing(8)
-        status_layout.addWidget(label("桌面端状态", "Small"))
+        status_layout.addWidget(label("Codex 桌面端", "Small"))
         self.status_label = label("●  正在检测…")
         self.status_label.setStyleSheet("color: #748094; font-size: 12px;")
         status_layout.addWidget(self.status_label)
         self.version_label = label("寻找本机 Codex 安装", "Small", True)
         status_layout.addWidget(self.version_label)
         layout.addWidget(card)
-        layout.addSpacing(7)
+        layout.addSpacing(2)
+        switcher_card = frame("SidebarStatus")
+        details = QVBoxLayout(switcher_card)
+        details.setContentsMargins(14, 13, 14, 13)
+        details.setSpacing(9)
+        version = QHBoxLayout()
+        version.addWidget(label("Codex Switcher", "Small"), 1)
+        version.addWidget(badge(f"v{__version__}", "purple"))
+        details.addLayout(version)
         local = QHBoxLayout()
+        local.setSpacing(5)
         lock = label("")
         lock.setPixmap(icon("shield", "#858b9a", 14).pixmap(14, 14))
         local.addWidget(lock)
         local.addWidget(label("账户配置保存在本机", "Small"))
         local.addStretch()
-        layout.addLayout(local)
+        details.addLayout(local)
+        layout.addWidget(switcher_card)
         return sidebar
 
     def navigate(self, index: int):
@@ -847,12 +869,19 @@ class Window(QMainWindow):
         if self.probe_busy:
             return
         self.probe_busy = True
-        self.work(desktop_processes, self.polled, self.poll_failed)
 
-    def polled(self, processes):
+        def inspect():
+            processes = desktop_processes()
+            return processes, observe(self.store, processes)
+
+        self.work(inspect, lambda result: self.polled(*result), self.poll_failed)
+
+    def polled(self, processes, observation=None):
         self.probe_busy = False
         self.process_unknown = False
-        changed = bool(processes) != bool(self.processes)
+        observation = observation or Observation("等待请求验证" if processes else "等待桌面端启动")
+        changed = bool(processes) != bool(self.processes) or self.route != observation
+        self.route = observation
         self.processes = processes
         self.status_label.setText("●  桌面端运行中" if processes else "●  桌面端已退出")
         self.status_label.setStyleSheet(
@@ -865,6 +894,8 @@ class Window(QMainWindow):
         self.probe_busy = False
         self.process_unknown = True
         self.status_label.setText("●  进程状态未知")
+        self.route = Observation("运行状态未知", "", "amber")
+        self.refresh_pages()
         self.message(text)
 
     def refresh_pages(self):
@@ -902,7 +933,7 @@ class Window(QMainWindow):
         head.addLayout(titles, 1)
         actions = QVBoxLayout()
         row = QHBoxLayout()
-        row.addWidget(button("导入配置", self.import_profile, "Ghost", "download"))
+        row.addWidget(button("从文件导入", self.import_profile, "Ghost", "download"))
         row.addWidget(button("添加账户", self.add_profile, "Primary", "plus", "#66509c"))
         actions.addLayout(row)
         actions.addStretch()
@@ -941,10 +972,20 @@ class Window(QMainWindow):
             row.addWidget(symbol)
             text = QVBoxLayout()
             text.setSpacing(6)
-            text.addWidget(label("已经配置过 Codex？"))
-            text.addWidget(label("导入当前 API 地址、模型和密钥，保留原有配置。", "Small", True))
+            text.addWidget(label("沿用本机 Codex 配置"))
+            text.addWidget(
+                label(
+                    "自动填写当前服务地址、模型等信息。确认保存后新增档案，不修改原配置。",
+                    "Small",
+                    True,
+                )
+            )
             row.addLayout(text, 1)
-            row.addWidget(button("一键导入", self.import_current_profile, "Quiet", "arrow"))
+            row.addWidget(
+                button(
+                    "读取当前配置", self.import_current_profile, "AccountAction", "arrow", "#7961ad"
+                )
+            )
             layout.addWidget(welcome)
         layout.addStretch()
         return scroll(content)
@@ -959,19 +1000,48 @@ class Window(QMainWindow):
             layout.addWidget(label("先添加你的第一个账户", "HeroTitle"))
             layout.addWidget(label("从官方登录开始，或连接自己的 API 服务。", "Muted"))
             return hero
-        top = QHBoxLayout()
+        busy = self.launch_busy or self.quit_busy
         left = QVBoxLayout()
-        left.setSpacing(12)
-        left.addWidget(badge("已选择 · 下次启动使用", "purple"))
+        left.setSpacing(10)
+        route = self.route
+        same = route.profile == p["id"] or route.profile == p["kind"] == "chatgpt"
+        if busy:
+            route = Observation("正在切换" if self.launch_busy else "正在退出")
+        tags = QHBoxLayout()
+        tags.setSpacing(8)
+        tags.addWidget(badge("已选择" if same else "已选择 · 下次启动使用"))
+        current = route.title
+        if not busy and route.profile and not same:
+            current = "当前 API · " + current if route.profile != "chatgpt" else "当前 · " + current
+        tags.addWidget(badge(current, route.tone))
+        detail = label(route.detail, "Small", True)
+        detail.setToolTip(route.detail)
+        tags.addWidget(detail, 1)
+        left.addLayout(tags)
         title = QHBoxLayout()
+        title.setSpacing(12)
         mark = label("")
         mark.setPixmap(
             icon("spark" if p["kind"] == "chatgpt" else "key", "#8b77bd", 28).pixmap(28, 28)
         )
         title.addWidget(mark)
-        name = label(p["name"], "HeroTitle")
-        name.setWordWrap(True)
+        name = label(p["name"], "HeroTitle", True)
+        name.setToolTip(p["name"])
         title.addWidget(name, 1)
+        if p["kind"] == "chatgpt":
+            account_action = button(
+                "查看登录进度" if p["id"] in self.login_dialogs else "登录 ChatGPT",
+                self.login,
+                "ProfileAction",
+                "external",
+                "#7961ad",
+            )
+        else:
+            account_action = button(
+                "编辑配置", lambda: self.edit_profile(p), "ProfileAction", "sliders", "#7961ad"
+            )
+        account_action.setEnabled(not busy)
+        title.addWidget(account_action, 0, Qt.AlignmentFlag.AlignVCenter)
         left.addLayout(title)
         sub = (
             "使用你的 ChatGPT 账户与套餐"
@@ -979,9 +1049,31 @@ class Window(QMainWindow):
             else p.get("base_url", "尚未填写接口地址")
         )
         left.addWidget(label(sub, "Muted", True))
-        top.addLayout(left, 1)
-        controls = QVBoxLayout()
-        controls.addStretch()
+        layout.addLayout(left)
+        layout.addWidget(frame("Divider"))
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(20)
+        facts = QHBoxLayout()
+        facts.setSpacing(12)
+        status, auth_text = self.profile_status(p)
+        for caption, value, weight in (
+            ("目标模型", p.get("model") or "官方默认", 4),
+            ("档案状态", auth_text, 5),
+            ("推理强度", p.get("effort", "high").upper(), 3),
+        ):
+            col = QVBoxLayout()
+            col.setSpacing(6)
+            col.addWidget(label(caption, "Small"))
+            detail = label(value, "StatValue", True)
+            if caption == "档案状态" and status == "error":
+                detail.setStyleSheet("color: #b45309;")
+            col.addWidget(detail)
+            col.addStretch()
+            facts.addLayout(col, weight)
+        bottom.addLayout(facts, 1)
+        actions = QHBoxLayout()
+        actions.setSpacing(12)
         text = "启动 Codex" if not self.processes else "重启并切换账户"
         self.launch_button = button(
             "正在退出并启动…" if self.launch_busy else text,
@@ -990,51 +1082,43 @@ class Window(QMainWindow):
             "arrow",
             "#ffffff",
         )
-        self.launch_button.setEnabled(not self.launch_busy)
-        controls.addWidget(self.launch_button)
+        self.launch_button.setEnabled(not busy)
+        self.launch_button.setMinimumHeight(44)
         if self.processes:
-            quit_button = button("仅退出 Codex", self.quit_desktop, "Ghost", "logout")
-            quit_button.setToolTip("请求 Codex 正常退出，不会重新启动")
-            controls.addWidget(quit_button)
-        if p["kind"] == "chatgpt":
-            login = button(
-                "查看登录进度" if p["id"] in self.login_dialogs else "登录 ChatGPT",
-                self.login,
+            quit_button = button(
+                "正在退出…" if self.quit_busy else "仅退出 Codex",
+                self.quit_desktop,
                 "Ghost",
-                "external",
+                "logout",
             )
-            controls.addWidget(login)
-        else:
-            controls.addWidget(button("编辑配置", lambda: self.edit_profile(p), "Ghost", "sliders"))
-        top.addLayout(controls)
-        layout.addLayout(top)
-        layout.addWidget(frame("Divider"))
-        facts = QHBoxLayout()
-        status, text = self.profile_status(p)
-        for title, value in (
-            ("模型", p.get("model") or "官方默认"),
-            ("认证状态", text),
-            ("推理强度", p.get("effort", "high").upper()),
-        ):
-            col = QVBoxLayout()
-            col.setSpacing(6)
-            col.addWidget(label(title, "Small"))
-            value_label = label(value, "StatValue", True)
-            col.addWidget(value_label)
-            facts.addLayout(col, 1)
-        layout.addLayout(facts)
+            quit_button.setToolTip("请求 Codex 正常退出，不会重新启动")
+            quit_button.setEnabled(not busy)
+            quit_button.setMinimumHeight(44)
+            actions.addWidget(quit_button)
+        actions.addWidget(self.launch_button)
+        bottom.addLayout(actions)
+        bottom.setAlignment(actions, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(bottom)
         return hero
 
     def profile_status(self, p: dict) -> tuple[str, str]:
         if p["kind"] == "chatgpt":
             status = auth_status(self.store.home(p))
+            warning = self.store.official_provider_override()
+            if warning and status[0] == "ready":
+                return "error", warning
             if status[0] != "ready" and self.store.can_activate_chatgpt(p):
                 return "ready", "官方登录已保存，启动时应用"
             return status
         if not p.get("api_key"):
             return "pending", "待填写密钥"
+        if self.route.profile == p["id"] and not (self.launch_busy or self.quit_busy):
+            if self.route.tone == "green":
+                return "ready", "对话接口已响应"
+            if self.route.tone == "amber":
+                return "error", "对话请求异常"
         if p.get("last_test") == "ok":
-            return "ready", "模型列表可访问"
+            return "ready", "仅模型列表已验证"
         if p.get("last_test") == "error":
             return "error", "接口测试失败"
         return "ready", "密钥已保存"
@@ -1066,14 +1150,24 @@ class Window(QMainWindow):
         info.setSpacing(9)
         title = QHBoxLayout()
         name = label(p["name"])
-        name.setWordWrap(True)
         name.setStyleSheet("font-size: 14px; font-weight: 600;")
+        name.ensurePolished()
+        name.setMinimumWidth(min(name.sizeHint().width() + 4, 340))
+        name.setWordWrap(True)
+        name.setToolTip(p["name"])
         title.addWidget(name)
         title.addWidget(badge("ChatGPT" if p["kind"] == "chatgpt" else "API Key", "gray"))
         title.addStretch()
         info.addLayout(title)
         code, text = self.profile_status(p)
         model = p.get("model") or ("官方默认模型" if p["kind"] == "chatgpt" else "待填写模型")
+        active = self.route.profile == p["id"] or (
+            self.route.profile == "chatgpt" and p["kind"] == "chatgpt"
+        )
+        if self.route.tone == "green" and active and not (self.launch_busy or self.quit_busy):
+            text = "当前使用   ·   " + (
+                "ChatGPT 登录" if p["kind"] == "chatgpt" else "对话接口已响应"
+            )
         sub = f"{model}   ·   {text}"
         info.addWidget(label(sub, "Small", True))
         row.addLayout(info, 1)
@@ -1107,8 +1201,8 @@ class Window(QMainWindow):
     def add_profile(self):
         self.edit_profile(make_profile(), new=True)
 
-    def edit_profile(self, profile, new=False):
-        dialog = ProfileDialog(self, profile, new)
+    def edit_profile(self, profile, new=False, source=""):
+        dialog = ProfileDialog(self, profile, new, source)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.refresh_pages()
             self.message("账户已保存，原有 Codex 全局配置未修改。")
@@ -1129,7 +1223,8 @@ class Window(QMainWindow):
     def do_import(self, path):
         try:
             profile = import_current(path, home=self.store.codex_home())
-            self.edit_profile(profile, new=True)
+            source = "当前 Codex 配置" if path is None else "所选 TOML 文件"
+            self.edit_profile(profile, new=True, source=source)
         except SwitcherError as exc:
             self.error(str(exc))
 
@@ -1170,7 +1265,7 @@ class Window(QMainWindow):
         if self.login_dialogs:
             self.message("请先完成登录并关闭登录窗口。")
             return
-        if not p or self.launch_busy:
+        if not p or self.launch_busy or self.quit_busy:
             return
         if not self.installation:
             self.navigate(2)
@@ -1179,8 +1274,8 @@ class Window(QMainWindow):
         if p["kind"] == "api" and auth_status(self.store.codex_home())[0] == "ready":
             choice = QMessageBox.question(
                 self,
-                "覆盖当前官方登录",
-                "切换会将 API Key 以明文写入共享 auth.json，覆盖当前官方登录。下次切回时可能需要重新授权。继续吗？",
+                "切换到 API 服务",
+                "将加密保留当前官方登录，并启用本机转发。继续旧对话时，上下文会发送到所选 API 服务。确认切换吗？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -1192,6 +1287,7 @@ class Window(QMainWindow):
 
         def done(process):
             self.launch_busy = False
+            self.route = Observation("正在验证启动状态")
             self.launch_process = process
             self.launch_profile = p["id"]
             self.message("已发出启动请求，正在检查桌面端…")
@@ -1211,6 +1307,7 @@ class Window(QMainWindow):
                 )
                 if choice == QMessageBox.StandardButton.Yes:
                     self.launch_busy = True
+                    self.refresh_pages()
                     self.message("已确认强制退出，正在关闭 ChatGPT…")
                     self.work(
                         lambda: self.force_launch(p),
@@ -1237,20 +1334,29 @@ class Window(QMainWindow):
         if self.launch_process and self.launch_process.poll() not in (None, 0):
             self.error("桌面端进程已退出。请检查安装路径并尝试从开始菜单打开。")
         else:
-            self.message("启动请求已完成；请在打开的官方窗口中确认账户与模型。")
+            self.message("已发出启动请求。发送消息后，工作台会显示最近的对话请求状态。")
         self.poll()
 
     def quit_desktop(self):
-        if not self.installation or not self.processes:
+        if not self.installation or not self.processes or self.launch_busy or self.quit_busy:
             return
+        self.quit_busy = True
+        self.refresh_pages()
         self.message("正在请求 Codex 正常退出…")
 
         def done(_):
+            self.quit_busy = False
             self.processes = []
+            self.route = Observation()
             self.status_label.setText("●  桌面端已退出")
             self.status_label.setStyleSheet("color: #748094; font-size: 12px;")
             self.refresh_pages()
             self.message("Codex 已退出，没有重新启动。")
+
+        def reset_quit(text, _error=None):
+            self.quit_busy = False
+            self.refresh_pages()
+            self.error(text)
 
         def failed(text, error=None):
             if isinstance(error, DesktopExitTimeout):
@@ -1265,18 +1371,23 @@ class Window(QMainWindow):
                     self.work(
                         lambda: force_exit_desktop(self.installation),
                         done,
-                        lambda message, _: self.error(message),
+                        reset_quit,
                     )
                 else:
+                    self.quit_busy = False
+                    self.refresh_pages()
                     self.message("已取消退出，ChatGPT 仍在运行。")
                 return
-            self.error(text)
+            reset_quit(text)
 
         self.work(lambda: request_desktop_exit(self.installation), done, failed)
 
     def login(self):
         if self.launch_busy:
             self.message("正在切换账户，请稍后登录。")
+            return
+        if self.processes and self.route.profile and self.route.profile != "chatgpt":
+            self.message("请先点击「仅退出 Codex」，再登录 ChatGPT，以免中断当前 API 对话。")
             return
         if self.login_dialogs:
             existing = next(iter(self.login_dialogs.values()))
@@ -1350,7 +1461,7 @@ class Window(QMainWindow):
         body.addWidget(label("数据与隐私", "SectionTitle"))
         body.addWidget(
             label(
-                "档案中的 API Key 由 Windows DPAPI 加密。切换时会覆盖共享的 auth.json，其中可能含明文密钥或登录令牌。请勿分享配置、备份或登录截图。",
+                "API 密钥和临时保留的官方登录由 Windows DPAPI 加密。API 模式通过本机转发，桌面端只接收临时凭据。请勿分享认证文件或备份。",
                 "Muted",
                 True,
             )

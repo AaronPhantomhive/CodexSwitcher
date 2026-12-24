@@ -12,11 +12,13 @@
 /switcher/*
 !/switcher/__init__.py
 !/switcher/core.py
+!/switcher/routing.py
 !/switcher/storage.py
 !/switcher/ui.py
 !/tests/
 /tests/*
 !/tests/test_core.py
+!/tests/test_routing.py
 !/tests/test_privacy.py
 !/tools/
 /tools/*

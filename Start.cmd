@@ -1,15 +1,34 @@
 @echo off
 setlocal
-cd /d "%~dp0"
-if exist "dist\CodexSwitcher-v0.1.7.exe" (
-    start "" "dist\CodexSwitcher-v0.1.7.exe"
-    exit /b
+cd /d "%~dp0" || exit /b 1
+set "PYTHON=.venv\Scripts\python.exe"
+set "PYTHONW=.venv\Scripts\pythonw.exe"
+
+if /i "%~1"=="--setup" goto setup
+if /i "%~1"=="--console" goto console
+if not "%~1"=="" goto usage
+if not exist "%PYTHONW%" goto missing
+start "" "%PYTHONW%" "app.py"
+exit /b %errorlevel%
+
+:console
+if not exist "%PYTHON%" goto missing
+"%PYTHON%" "app.py"
+exit /b %errorlevel%
+
+:setup
+if not exist "%PYTHON%" (
+    py -3.12 -m venv .venv
+    if errorlevel 1 exit /b 1
 )
-if exist ".venv\Scripts\pythonw.exe" (
-    start "" ".venv\Scripts\pythonw.exe" "app.py"
-    exit /b
-)
-echo Run these commands first:
-echo py -3 -m venv .venv
-echo .venv\Scripts\python.exe -m pip install -r requirements.txt
-pause
+"%PYTHON%" -m pip install -r requirements.txt
+exit /b %errorlevel%
+
+:missing
+echo Python environment not found. Install Python 3.12 and run Start.cmd --setup first.
+if "%~1"=="" pause
+exit /b 1
+
+:usage
+echo Usage: Start.cmd [--console ^| --setup]
+exit /b 2

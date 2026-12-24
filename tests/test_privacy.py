@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from switcher.routing import ALIASES, OFFICIAL, Route
+from unittest.mock import Mock
 from switcher.core import (
     Installation,
     Store,
@@ -33,6 +35,12 @@ class PrivacyTests(unittest.TestCase):
         self.home.mkdir()
         self.config = self.home / "config.toml"
         self.auth = self.home / "auth.json"
+        self.route = Route("http://127.0.0.1:9/switcher/" + "a" * 32 + "/v1", "cs-local-test")
+        relay = patch(
+            "switcher.core.start_relay", return_value=(self.route, Mock(poll=lambda: None))
+        )
+        relay.start()
+        self.addCleanup(relay.stop)
         self.api = make_profile()
         self.api.update(model="demo", api_key=encrypt_key("synthetic"), project=str(self.root))
 
@@ -59,7 +67,7 @@ class PrivacyTests(unittest.TestCase):
     def test_malformed_auth_does_not_get_overwritten(self):
         self.auth.write_text("broken")
         with self.assertRaises(SwitcherError):
-            self.store.prepare(self.api)
+            self.store.prepare(self.api, route=self.route)
         self.assertFalse(self.config.exists())
         self.assertEqual(self.auth.read_text(), "broken")
 
@@ -85,7 +93,7 @@ class PrivacyTests(unittest.TestCase):
 
         with patch("switcher.core.atomic_write", side_effect=fail_auth):
             with self.assertRaises(SwitcherError):
-                self.store.prepare(self.api)
+                self.store.prepare(self.api, route=self.route)
         self.assertEqual(self.config.read_bytes(), original)
         self.assertEqual(self.auth.read_text(), "{}")
 

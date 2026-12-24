@@ -19,6 +19,7 @@ import uuid
 
 import tomlkit
 
+from .routing import LOCAL_URL, TOKEN_PREFIX, Route, configure, route_matches, start_relay
 from .storage import SwitcherError, atomic_write, decrypt_key, encrypt_key
 
 
@@ -26,7 +27,6 @@ DEFAULT_ROOT = (
     Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "CodexSwitcher"
 )
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-KEY_ENV = "CODEX_SWITCHER_API_KEY"
 
 
 class DesktopExitTimeout(SwitcherError):
@@ -55,9 +55,17 @@ def validate_profile(profile: dict, require_key: bool = True) -> None:
         raise SwitcherError("请选择有效的账户类型。")
     if profile["kind"] == "api":
         validate_url(profile.get("base_url", ""))
+        binding = profile.get("key_endpoint")
+        if binding and decrypt_key(binding) != profile["base_url"].rstrip("/"):
+            raise SwitcherError("密钥保存时的接口与当前地址不一致，请核对并重新输入密钥。")
+        key = decrypt_key(profile.get("api_key", ""))
+        if key and (not key.isascii() or not key.isprintable() or any(c.isspace() for c in key)):
+            raise SwitcherError("密钥含空格或无效字符，请核对后重新输入。")
+        if key.startswith(TOKEN_PREFIX):
+            raise SwitcherError("不能将本机转发凭据用作 API Key。")
         if not profile.get("model", "").strip():
             raise SwitcherError("请填写服务商提供的模型名称。")
-        if require_key and not decrypt_key(profile.get("api_key", "")):
+        if require_key and not key:
             raise SwitcherError("请先输入 API Key，再启动这个账户。")
     if profile.get("effort", "high") not in ("minimal", "low", "medium", "high", "xhigh"):
         raise SwitcherError("推理强度设置无效。")
@@ -66,10 +74,11 @@ def validate_profile(profile: dict, require_key: bool = True) -> None:
 def validate_url(url: str) -> None:
     try:
         parsed = urllib.parse.urlsplit(url)
-        _ = parsed.port
+        if parsed.port == 0:
+            raise ValueError()
     except ValueError:
         raise SwitcherError("API 地址或端口无效。") from None
-    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+    if parsed.scheme not in ("https", "http") or not parsed.hostname or not url.isprintable():
         raise SwitcherError("请填写完整的 API 地址，例如 https://api.example.com/v1。")
     if (
         "@" in parsed.netloc
@@ -92,6 +101,14 @@ def has_chatgpt_login(data: object) -> bool:
     tokens = data.get("tokens")
     token = tokens.get("access_token") if isinstance(tokens, dict) else None
     return isinstance(token, str) and bool(token.strip())
+
+
+def official_route_warning(doc: dict) -> str:
+    if doc.get("model_provider", "openai") != "openai":
+        return "当前默认接口非官方"
+    if not route_matches(doc) or doc.get("chatgpt_base_url"):
+        return "存在自定义 OpenAI 接口"
+    return ""
 
 
 class Store:
@@ -124,7 +141,14 @@ class Store:
                         raise ValueError()
                     if any(
                         not isinstance(p.get(field, ""), str)
-                        for field in ("model", "base_url", "api_key", "project", "effort")
+                        for field in (
+                            "model",
+                            "base_url",
+                            "api_key",
+                            "key_endpoint",
+                            "project",
+                            "effort",
+                        )
                     ):
                         raise ValueError()
                     p.setdefault("effort", "high")
@@ -145,6 +169,9 @@ class Store:
             }
             self.save()
         self.data.setdefault("codex_home", str(default_home))
+        for p in self.profiles:
+            if p["kind"] == "api" and p.get("api_key") and "key_endpoint" not in p:
+                p["key_endpoint"] = encrypt_key(p.get("base_url", "").rstrip("/"))
         if not isinstance(self.data["codex_home"], str) or not isinstance(
             self.data.get("desktop_path", ""), str
         ):
@@ -170,6 +197,10 @@ class Store:
         self.save()
 
     def put(self, profile: dict) -> None:
+        profile["revision"] = uuid.uuid4().hex
+        if profile["kind"] == "api" and profile.get("api_key"):
+            validate_profile(profile)
+            profile["key_endpoint"] = encrypt_key(profile["base_url"].rstrip("/"))
         old = next((i for i, p in enumerate(self.profiles) if p["id"] == profile["id"]), None)
         if old is None:
             self.profiles.append(profile)
@@ -208,17 +239,21 @@ class Store:
         """Locate OAuth credentials from the first isolated-profile release."""
         return self.profile_dir(profile) / "codex"
 
-    def auth_payload(self, profile: dict) -> dict:
+    def auth_payload(self, profile: dict, route: Route | None = None) -> dict:
         if profile["kind"] == "api":
-            key = decrypt_key(profile.get("api_key", ""))
-            if not key:
-                raise SwitcherError("请先输入 API Key，再切换账户。")
-            return {"auth_mode": "apikey", "OPENAI_API_KEY": key}
+            if not route:
+                raise SwitcherError("API 模式需要先启动本机转发。")
+            return route.auth
 
-        for directory in (self.codex_home(), self.legacy_home(profile)):
+        for directory in (self.codex_home(), self.root, self.legacy_home(profile)):
             try:
-                data = json.loads((directory / "auth.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                if directory == self.root:
+                    data = json.loads(
+                        decrypt_key((self.root / "official.dpapi").read_text("utf-8"))
+                    )
+                else:
+                    data = json.loads((directory / "auth.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError, SwitcherError):
                 continue
             if has_chatgpt_login(data):
                 return data
@@ -233,6 +268,16 @@ class Store:
         except SwitcherError:
             return False
 
+    def official_provider_override(self) -> str:
+        """Only report configuration state, never endpoints or credentials."""
+        try:
+            data = tomlkit.parse((self.codex_home() / "config.toml").read_text(encoding="utf-8"))
+            return official_route_warning(data)
+        except FileNotFoundError:
+            return ""
+        except (OSError, ValueError, SwitcherError, tomlkit.exceptions.TOMLKitError):
+            return "无法核对接口配置"
+
     def ensure_original_backup(self, existing: str) -> None:
         backup = self.root / "original-config.toml"
         marker = self.root / "original-config.missing"
@@ -246,11 +291,13 @@ class Store:
                 "The shared config.toml did not exist when Codex Switcher first managed it.\n",
             )
 
-    def prepare(self, profile: dict, apply_auth: bool = True) -> Path:
+    def prepare(
+        self, profile: dict, apply_auth: bool = True, *, route: Route | None = None
+    ) -> Path:
         validate_profile(profile)
         home = self.codex_home()
         home.mkdir(parents=True, exist_ok=True)
-        auth = self.auth_payload(profile) if apply_auth else None
+        auth = self.auth_payload(profile, route) if apply_auth else None
         path = home / "config.toml"
         existing = path.read_bytes().decode("utf-8") if path.exists() else ""
         try:
@@ -265,27 +312,13 @@ class Store:
         else:
             doc.pop("model", None)
         doc["model_reasoning_effort"] = profile.get("effort", "high")
-        if profile["kind"] == "api":
-            doc["model_provider"] = "switcher_api"
-            if "model_providers" not in doc:
-                doc["model_providers"] = tomlkit.table()
-            provider = doc["model_providers"].get("switcher_api", tomlkit.table())
-            provider.pop("experimental_bearer_token", None)
-            provider.update(
-                {
-                    "name": profile["name"],
-                    "base_url": profile["base_url"].rstrip("/"),
-                    "wire_api": "responses",
-                    "env_key": KEY_ENV,
-                    "requires_openai_auth": False,
-                }
-            )
-            doc["model_providers"]["switcher_api"] = provider
-        else:
-            doc["model_provider"] = "openai"
-            if "model_providers" in doc:
-                doc["model_providers"].pop("switcher_api", None)
+        if (profile["kind"] == "api") != bool(route):
+            raise SwitcherError("认证方式与目标接口不一致，已停止切换。")
+        doc.pop("chatgpt_base_url", None)
+        configure(doc, route)
         rendered = tomlkit.dumps(doc)
+        if not route_matches(tomlkit.parse(rendered), route.url if route else ""):
+            raise SwitcherError("无法确认服务商接口配置，已停止切换。")
         changed = rendered != existing
         existed = path.exists()
         auth_path = home / "auth.json"
@@ -296,6 +329,8 @@ class Store:
                     raise ValueError()
             except (ValueError, OSError):
                 raise SwitcherError("无法读取当前认证文件，已停止切换。") from None
+            if route and has_chatgpt_login(previous):
+                atomic_write(self.root / "official.dpapi", encrypt_key(json.dumps(previous)))
             if previous == auth:
                 auth = None
         if changed:
@@ -318,6 +353,8 @@ class Store:
                             "认证写入失败且配置恢复失败，请检查配置备份。"
                         ) from None
                 raise SwitcherError("无法写入认证文件，已保留原配置。") from None
+        if apply_auth and not route:
+            (self.root / "official.dpapi").unlink(missing_ok=True)
         return home
 
 
@@ -348,13 +385,19 @@ def import_current(path: Path | None = None, *, home: Path | None = None) -> dic
         key = provider.get("experimental_bearer_token", "")
         model = data.get("model", provider.get("model", ""))
         effort = data.get("model_reasoning_effort", "high")
-        url = provider.get("base_url", "https://api.openai.com/v1")
+        url = provider.get("base_url", data.get("openai_base_url", "https://api.openai.com/v1"))
+        if isinstance(url, str) and LOCAL_URL.fullmatch(url):
+            raise SwitcherError("当前是临时转发地址，请直接编辑原 API 档案。")
         if not all(isinstance(value, str) for value in (provider_id, key, model, effort, url)):
             raise ValueError()
     except (ValueError, TypeError, AttributeError, OSError, tomlkit.exceptions.TOMLKitError):
         raise SwitcherError("无法读取所选 TOML 配置，请检查文件内容和读取权限。") from None
     is_api = bool(
-        provider_id != "openai" or provider.get("base_url") or provider.get("env_key") or key
+        provider_id != "openai"
+        or data.get("openai_base_url")
+        or provider.get("base_url")
+        or provider.get("env_key")
+        or key
     )
     if is_api:
         if not provider.get("base_url") and provider_id != "openai":
@@ -365,7 +408,7 @@ def import_current(path: Path | None = None, *, home: Path | None = None) -> dic
             auth = json.loads((config.parent / "auth.json").read_text(encoding="utf-8"))
             if isinstance(auth, dict) and auth.get("auth_mode") in (None, "apikey"):
                 saved = auth.get("OPENAI_API_KEY")
-                if isinstance(saved, str) and saved:
+                if isinstance(saved, str) and saved and not saved.startswith(TOKEN_PREFIX):
                     key, is_api = saved, True
         except (OSError, ValueError):
             pass
@@ -449,6 +492,21 @@ def discover_installation(override: str = "") -> Installation | None:
     return None
 
 
+def process_started(pid):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return time.time()
+    try:
+        values = [ctypes.c_ulonglong() for _ in range(4)]
+        if kernel.GetProcessTimes(wintypes.HANDLE(handle), *[ctypes.byref(v) for v in values]):
+            return values[0].value / 10_000_000 - 11644473600
+        return time.time()
+    finally:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+
+
 def desktop_processes() -> list[dict]:
     if sys.platform != "win32":
         return []
@@ -459,7 +517,9 @@ def desktop_processes() -> list[dict]:
         )
         for row in csv.reader(io.StringIO(raw.decode("mbcs", errors="replace"))):
             if len(row) >= 2 and row[0].lower() == "chatgpt.exe":
-                result.append({"name": row[0], "pid": int(row[1])})
+                result.append(
+                    {"name": row[0], "pid": int(row[1]), "started": process_started(int(row[1]))}
+                )
         return result
     except (OSError, ValueError, subprocess.SubprocessError):
         raise SwitcherError("暂时无法检测桌面端进程，请稍后刷新。") from None
@@ -592,17 +652,15 @@ def child_environment(store: Store, profile: dict) -> dict:
         if upper in (
             "OPENAI_API_KEY",
             "OPENAI_BASE_URL",
+            "OPENAI_API_BASE",
+            "CHATGPT_BASE_URL",
+            "SWITCHER_LAUNCH",
             "ELECTRON_RUN_AS_NODE",
             "NODE_OPTIONS",
         ) or upper.startswith(("CODEX_", "BROWSER_USE_", "SKY_", "NODE_REPL_")):
             env.pop(name, None)
     env["CODEX_HOME"] = str(store.home(profile))
     env.pop("CODEX_ELECTRON_USER_DATA_PATH", None)
-    if profile["kind"] == "api":
-        key = decrypt_key(profile.get("api_key", ""))
-        if not key:
-            raise SwitcherError("请先输入 API Key。")
-        env[KEY_ENV] = key
     return env
 
 
@@ -617,22 +675,36 @@ def launch_desktop(
         raise SwitcherError("桌面端程序不存在，请重新选择安装路径。")
     # Validate credentials before closing the user's current application.
     env = child_environment(store, profile)
-    store.auth_payload(profile)
+    if profile["kind"] == "chatgpt":
+        store.auth_payload(profile)
     try:
         exit_desktop(installation)
     except DesktopExitTimeout:
         if not force:
             raise
         force_exit_desktop(installation)
-    store.prepare(profile)
-    return subprocess.Popen(
-        [str(installation.desktop)],
-        cwd=project,
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=NO_WINDOW,
-    )
+    route = helper = None
+    if profile["kind"] == "api":
+        route, helper = start_relay(store, profile)
+    try:
+        home = store.prepare(profile, route=route)
+        if route:
+            if helper.poll() is not None or not route.active(home):
+                raise SwitcherError("本机转发或密钥与接口不匹配，已停止启动。")
+        elif store.official_provider_override() or auth_status(home)[0] != "ready":
+            raise SwitcherError("未能确认官方登录和接口配置，已停止启动。")
+        return subprocess.Popen(
+            [str(installation.desktop)],
+            cwd=project,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+        )
+    except Exception:
+        if helper:
+            helper.terminate()
+        raise
 
 
 def login_parameters(

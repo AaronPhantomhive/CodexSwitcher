@@ -2,7 +2,7 @@
 
 import os
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QPA_PLATFORM", "windows" if os.name == "nt" else "offscreen")
 from pathlib import Path
 import struct
 import sys
@@ -10,7 +10,7 @@ import tempfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt
 from PySide6.QtWidgets import QApplication
 from switcher.core import Store, Installation, encrypt_key
 from switcher.ui import ProfileDialog, Window, app_icon, apply_theme
@@ -31,13 +31,14 @@ with tempfile.TemporaryDirectory() as temporary:
         base_url="https://api.example.com/v1",
         api_key=encrypt_key("sk-preview-not-a-real-key"),
     )
-    store.put(profile)
+    store.profiles[0]["model"] = "demo-model"
     with patch("switcher.ui.auth_status", return_value=("pending", "尚未登录")), patch.object(
         store, "can_activate_chatgpt", return_value=False
     ):
         window = Window(store, probe=False)
+        window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
         window.scanned(Installation(Path(r"C:\Demo\ChatGPT.exe"), None, "Demo", False))
-    window.polled([])
+        window.polled([{"pid": 1}])
     window.show()
     app.processEvents()
     window.grab().save(str(out / "preview.png"))
@@ -45,6 +46,7 @@ with tempfile.TemporaryDirectory() as temporary:
     app.processEvents()
     window.grab().save(str(out / "settings.png"))
     dialog = ProfileDialog(window, profile)
+    dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     dialog.show()
     app.processEvents()
     dialog.grab().save(str(out / "editor.png"))

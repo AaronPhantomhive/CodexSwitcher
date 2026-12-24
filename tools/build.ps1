@@ -10,6 +10,9 @@ if (-not (Test-Path -LiteralPath $pythonExe)) {
 if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
 & $pythonExe tools\preview.py
 if ($LASTEXITCODE -ne 0) { throw 'Icon generation failed.' }
-& $pythonExe -m PyInstaller --noconfirm --clean --onefile --windowed --name CodexSwitcher-v0.1.7 --icon assets\app.ico app.py
+$version = & $pythonExe -c "from switcher import __version__; print(__version__)"
+if ($LASTEXITCODE -ne 0 -or -not $version) { throw 'Unable to read the application version.' }
+$appName = "CodexSwitcher-v$version"
+& $pythonExe -m PyInstaller --noconfirm --clean --onefile --windowed --name $appName --icon assets\app.ico app.py
 if ($LASTEXITCODE -ne 0) { throw 'Packaging failed.' }
-Write-Output 'Ready: dist\CodexSwitcher-v0.1.7.exe'
+Write-Output "Ready: dist\$appName.exe"
