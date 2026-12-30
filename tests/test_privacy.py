@@ -101,6 +101,7 @@ class PrivacyTests(unittest.TestCase):
         desktop = self.root / "ChatGPT.exe"
         desktop.touch()
         with patch("switcher.core.exit_desktop"), patch("switcher.core.subprocess.Popen") as spawn:
+            spawn.return_value.wait.side_effect = subprocess.TimeoutExpired("desktop", 3.5)
             launch_desktop(self.store, self.api, Installation(desktop, None, "demo", False))
         for stream in ("stdout", "stderr"):
             self.assertEqual(spawn.call_args.kwargs[stream], subprocess.DEVNULL)

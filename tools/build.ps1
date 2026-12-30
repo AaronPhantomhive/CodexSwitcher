@@ -37,7 +37,15 @@ VSVersionInfo(
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ])
 "@ | Set-Content -LiteralPath build\version.txt -Encoding ascii
-& $pythonExe -m PyInstaller --noconfirm --clean --onefile --windowed --name $appName --icon assets\app.ico --version-file build\version.txt app.py
+# Include only reviewed notices and the license from the actual build interpreter.
+$runtimeLicense = & $pythonExe -c "import sys; from pathlib import Path; print(Path(sys.base_prefix) / 'LICENSE.txt')"
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $runtimeLicense -PathType Leaf)) { throw 'Python runtime license not found.' }
+Copy-Item -LiteralPath $runtimeLicense -Destination 'build\Python-runtime.txt'
+$noticeArgs = @('--add-data', 'THIRD_PARTY_NOTICES.md:.', '--add-data', 'LICENSE:.', '--add-data', 'build\Python-runtime.txt:licenses')
+foreach ($notice in 'LGPL-3.0-only.txt', 'GPL-3.0-only.txt', 'tomlkit.txt', 'pyinstaller.txt', 'Python-3.12.10.txt') {
+    $noticeArgs += @('--add-data', "licenses\${notice}:licenses")
+}
+& $pythonExe -m PyInstaller @noticeArgs --noconfirm --clean --onefile --windowed --name $appName --icon assets\app.ico --version-file build\version.txt app.py
 if ($LASTEXITCODE -ne 0) { throw 'Packaging failed.' }
 Copy-Item -LiteralPath "dist\$appName.exe" -Destination dist\CodexSwitcher-Windows.exe
 & $pythonExe tools\source_archive.py

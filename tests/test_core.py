@@ -22,7 +22,7 @@ from switcher.core import (
     import_current,
     launch_desktop,
     make_profile,
-    start_chatgpt_login,
+    login_parameters,
     test_connection,
     validate_profile,
     exit_desktop,
@@ -265,6 +265,7 @@ class CoreTests(unittest.TestCase):
         with patch("switcher.core.desktop_processes", return_value=[]), patch(
             "switcher.core.subprocess.Popen"
         ) as popen:
+            popen.return_value.wait.side_effect = subprocess.TimeoutExpired("desktop", 3.5)
             launch_desktop(self.store, self.api, install)
             args, kwargs = popen.call_args
             self.assertEqual(args[0], [str(install.desktop)])
@@ -333,7 +334,7 @@ class CoreTests(unittest.TestCase):
         desktop.touch()
         install = Installation(desktop, None, "test", True)
         order = []
-        real_prepare = self.store.prepare
+        real_prepare = self.store.applied
 
         def prepare(profile, **kwargs):
             order.append("prepare")
@@ -341,8 +342,10 @@ class CoreTests(unittest.TestCase):
 
         with patch(
             "switcher.core.exit_desktop", side_effect=lambda _: order.append("exit")
-        ), patch.object(self.store, "prepare", side_effect=prepare), patch(
-            "switcher.core.subprocess.Popen", side_effect=lambda *a, **kw: order.append("launch")
+        ), patch.object(self.store, "applied", side_effect=prepare), patch(
+            "switcher.core.subprocess.Popen",
+            side_effect=lambda *a, **kw: order.append("launch")
+            or Mock(wait=Mock(side_effect=subprocess.TimeoutExpired("desktop", 3.5))),
         ):
             launch_desktop(self.store, self.api, install)
         self.assertEqual(order, ["exit", "prepare", "launch"])
@@ -356,21 +359,23 @@ class CoreTests(unittest.TestCase):
                 )
             stop.assert_not_called()
 
-    def test_official_login_uses_profile_home(self):
+    def test_official_login_uses_isolated_home(self):
         profile = make_profile("chatgpt")
         install = Installation(Path("ChatGPT.exe"), Path("codex.exe"), "test", True)
-        with patch("switcher.core.subprocess.Popen") as popen:
-            start_chatgpt_login(self.store, profile, install)
-            args, kwargs = popen.call_args
-            self.assertEqual(args[0], ["codex.exe", "login"])
-            self.assertEqual(kwargs["env"]["CODEX_HOME"], str(self.store.home(profile)))
-            self.assertNotIn("CODEX_SWITCHER_API_KEY", kwargs["env"])
-            self.assertEqual(kwargs["stdout"], subprocess.PIPE)
-            self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
-            self.assertEqual(kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
-        with patch("switcher.core.subprocess.Popen") as popen:
-            start_chatgpt_login(self.store, profile, install, device=True)
-            self.assertEqual(popen.call_args[0][0], ["codex.exe", "login", "--device-auth"])
+        for device in [False, True]:
+            workspace = self.root / str(device)
+            workspace.mkdir()
+            args, home, env = login_parameters(self.store, profile, install, device, home=workspace)
+            self.assertEqual(args, ["codex.exe", "login"] + (["--device-auth"] if device else []))
+            self.assertEqual(env["CODEX_HOME"], str(workspace))
+            self.assertEqual(home, workspace)
+            self.assertNotIn("CODEX_SWITCHER_API_KEY", env)
+            self.assertFalse(self.store.codex_home().exists())
+            self.assertFalse((home / "auth.json").exists())
+            self.assertEqual(
+                tomlkit.parse((home / "config.toml").read_text())["cli_auth_credentials_store"],
+                "file",
+            )
 
     def test_auth_status_does_not_mistake_api_key_for_chatgpt(self):
         home = self.root / "auth-test"

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+import json
 import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 
 
 class SwitcherError(Exception):
@@ -69,10 +72,14 @@ def decrypt_key(value: str) -> str:
 
 
 def atomic_write(path: Path, value: str) -> None:
+    atomic_bytes(path, value.encode("utf-8"))
+
+
+def atomic_bytes(path: Path, value: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+        with os.fdopen(fd, "wb") as stream:
             stream.write(value)
             stream.flush()
             os.fsync(stream.fileno())
@@ -80,3 +87,79 @@ def atomic_write(path: Path, value: str) -> None:
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+@contextmanager
+def exclusive_lock(path: Path, busy: str):
+    """A Windows byte-range lock is released by the OS even after abnormal exit."""
+    import msvcrt
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        handle.seek(0)
+        # Windows can finish releasing an exited process's locks after wait() returns.
+        for attempt in range(6):
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if attempt == 5:
+                    raise SwitcherError(busy) from None
+                time.sleep(0.05)
+        # Never unlink a lock file. Closing the handle releases the byte.
+        yield
+
+
+def _read_optional(path: Path):
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def switch_files(root: Path, home: Path):
+    """Hold the write lock until launch verification or the entire rollback finishes."""
+    with exclusive_lock(root / "switch.lock", "其他操作正在修改账户配置，请稍后重试。"):
+        files = (
+            home / "auth.json",
+            home / "config.toml",
+            root / "official.dpapi",
+            root / "active-relay.dpapi",
+            home / "config.toml.bak",
+            root / "original-config.toml",
+            root / "original-config.missing",
+        )
+        before = {path: _read_optional(path) for path in files}
+        try:
+            yield
+        except Exception as error:
+            failures = []
+            for path, original in before.items():
+                try:
+                    if _read_optional(path) == original:
+                        continue
+                    if original is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        atomic_bytes(path, original)
+                except OSError:
+                    failures.append(path.name)
+            if failures:
+                # Do not discard the only usable copy if, for example, auth.json is locked.
+                try:
+                    snapshot = {
+                        str(p): base64.b64encode(b).decode("ascii") if b is not None else None
+                        for p, b in before.items()
+                    }
+                    name = "recovery-" + os.urandom(8).hex() + ".dpapi"
+                    atomic_write(root / name, encrypt_key(json.dumps(snapshot)))
+                    hint = f"切换前的文件已加密保存到数据目录的 {name}。"
+                except (SwitcherError, OSError):
+                    hint = "无法保存加密副本，请检查数据目录权限和可用空间。"
+                raise SwitcherError(
+                    "未能完整回滚（" + "、".join(failures) + "）。" + hint
+                ) from None
+            if isinstance(error, SwitcherError):
+                raise
+            raise SwitcherError("操作失败，已恢复切换前的配置和认证文件。") from error

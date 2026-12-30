@@ -4,6 +4,14 @@
 !/README.md
 !/SECURITY.md
 !/LICENSE
+!/THIRD_PARTY_NOTICES.md
+!/licenses/
+/licenses/*
+!/licenses/LGPL-3.0-only.txt
+!/licenses/GPL-3.0-only.txt
+!/licenses/pyinstaller.txt
+!/licenses/tomlkit.txt
+!/licenses/Python-3.12.10.txt
 !/Start.cmd
 !/app.py
 !/requirements.txt
@@ -19,6 +27,7 @@
 /tests/*
 !/tests/test_core.py
 !/tests/test_routing.py
+!/tests/test_switching.py
 !/tests/test_privacy.py
 !/tools/
 /tools/*

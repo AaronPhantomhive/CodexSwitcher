@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 
 from PySide6.QtCore import (
     QByteArray,
@@ -51,13 +52,17 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
 from . import __version__
-from .routing import Observation, observe
+from .storage import exclusive_lock
+from .routing import Observation, observe, recover_relay, recovery_session
 from .core import (
+    DEFAULT_ROOT,
+    apply_login,
     DesktopExitTimeout,
     Installation,
     Store,
@@ -69,6 +74,7 @@ from .core import (
     encrypt_key,
     force_exit_desktop,
     import_current,
+    is_desktop_image,
     launch_desktop,
     make_profile,
     exit_desktop as request_desktop_exit,
@@ -575,18 +581,26 @@ class LoginDialog(QDialog):
         self.code_label.hide()
         self.copy_button.hide()
         self.close_button.setText("取消")
+        process = QProcess(self)
+        self.process = process
         try:
+            process.workspace = tempfile.TemporaryDirectory(
+                prefix="login-", dir=self.window.store.root
+            )
             args, home, env = login_parameters(
-                self.window.store, self.profile, self.window.installation, device
+                self.window.store,
+                self.profile,
+                self.window.installation,
+                device,
+                home=Path(process.workspace.name),
             )
         except (SwitcherError, OSError) as exc:
+            self.cleanup_login(process)
             self.status.setText(
                 str(exc) if isinstance(exc, SwitcherError) else "无法访问账户目录，请检查权限。"
             )
             self.close_button.setText("关闭")
             return
-        process = QProcess(self)
-        self.process = process
         process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         environment = QProcessEnvironment()
         for key, value in env.items():
@@ -594,7 +608,7 @@ class LoginDialog(QDialog):
         process.setProcessEnvironment(environment)
         process.setWorkingDirectory(str(home))
         process.readyReadStandardOutput.connect(lambda: self.read_output(process))
-        process.finished.connect(lambda code, state: self.finished_login(process, code))
+        process.finished.connect(lambda code, state: self.finished_login(process, code, state))
         process.errorOccurred.connect(lambda error: self.process_error(process, error))
         self.status.setText(
             "正在请求设备码，无需占用本地回调端口…"
@@ -631,12 +645,33 @@ class LoginDialog(QDialog):
         if not self.device and self.login_url:
             self.device_button.setEnabled(True)
 
-    def finished_login(self, process, code):
-        if process is not self.process or self.canceled:
+    def cleanup_login(self, process):
+        workspace = getattr(process, "workspace", None)
+        if workspace:
+            try:
+                workspace.cleanup()
+                process.workspace = None
+            except OSError:
+                self.window.message("临时登录目录清理失败，请检查数据目录中的 login- 文件夹。")
+
+    def finished_login(self, process, code, state):
+        try:
+            if process is not self.process or self.canceled:
+                return
+            self.read_output(process)
+            self.device_button.setEnabled(True)
+            succeeded = code == 0 and state == QProcess.ExitStatus.NormalExit
+            if succeeded:
+                apply_login(self.window.store, self.profile, Path(process.workspace.name))
+        except (OSError, SwitcherError) as exc:
+            self.status.setText(
+                str(exc) if isinstance(exc, SwitcherError) else "无法保存登录，请检查目录权限。"
+            )
+            self.close_button.setText("关闭")
             return
-        self.read_output(process)
-        self.device_button.setEnabled(True)
-        if code == 0 and auth_status(self.window.store.home(self.profile))[0] == "ready":
+        finally:
+            self.cleanup_login(process)
+        if succeeded:
             self.status.setText("登录成功。官方凭据已保存到原来的 Codex 环境。")
             self.close_button.setText("完成")
             self.device_button.setEnabled(False)
@@ -654,7 +689,7 @@ class LoginDialog(QDialog):
         ):
             self.log.appendPlainText("\n本地回调端口不可用，正在自动切换设备码登录…")
             self.status.setText("本地回调端口被系统限制，正在改用设备码登录。")
-            QTimer.singleShot(300, lambda: self.restart(True))
+            QTimer.singleShot(300, lambda: self.restart(True) if self.process is process else None)
         else:
             hint = (
                 "设备码登录未完成。请检查上方官方提示，可重试或检查网络与 ChatGPT 安全设置。"
@@ -671,6 +706,7 @@ class LoginDialog(QDialog):
         if process is not self.process or self.canceled:
             return
         if error == QProcess.ProcessError.FailedToStart:
+            self.cleanup_login(process)
             self.status.setText("无法启动官方登录程序，请检查桌面端安装路径。")
             self.log.appendPlainText(process.errorString())
             self.close_button.setText("关闭")
@@ -682,10 +718,11 @@ class LoginDialog(QDialog):
         old = self.process
         if old and old.state() != QProcess.ProcessState.NotRunning:
             self.process = None
-            old.kill()
+            self.device_button.setEnabled(False)
             old.finished.connect(
                 lambda *_: self.start(device) if self.isVisible() and not self.canceled else None
             )
+            old.kill()
         else:
             self.start(device)
 
@@ -703,7 +740,64 @@ class LoginDialog(QDialog):
         process = self.process
         if process and process.state() != QProcess.ProcessState.NotRunning:
             process.kill()
+            process.waitForFinished(3000)
+        if process and process.state() == QProcess.ProcessState.NotRunning:
+            self.cleanup_login(process)
         super().reject()
+
+
+class LicenseDialog(QDialog):
+    """Only display the license resources distributed with this application."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("第三方软件与许可证")
+        self.resize(760, 580)
+        base = Path(__file__).resolve().parents[1]
+        if getattr(sys, "frozen", False):
+            base = Path(sys._MEIPASS)
+            runtime = base / "licenses" / "Python-runtime.txt"
+        else:
+            runtime = Path(sys.base_prefix) / "LICENSE.txt"
+        self.files = {
+            "THIRD_PARTY_NOTICES.md": base / "THIRD_PARTY_NOTICES.md",
+            "LICENSE": base / "LICENSE",
+            "licenses/LGPL-3.0-only.txt": base / "licenses" / "LGPL-3.0-only.txt",
+            "licenses/GPL-3.0-only.txt": base / "licenses" / "GPL-3.0-only.txt",
+            "licenses/tomlkit.txt": base / "licenses" / "tomlkit.txt",
+            "licenses/pyinstaller.txt": base / "licenses" / "pyinstaller.txt",
+            "licenses/Python-3.12.10.txt": base / "licenses" / "Python-3.12.10.txt",
+            "Python 运行时 " + sys.version.split()[0]: runtime,
+        }
+        layout = QVBoxLayout(self)
+        self.choice = QComboBox()
+        self.choice.addItems(list(self.files))
+        self.viewer = QTextBrowser()
+        self.viewer.setOpenLinks(False)
+        self.viewer.anchorClicked.connect(self.follow_link)
+        self.choice.currentTextChanged.connect(self.show_document)
+        layout.addWidget(self.choice)
+        layout.addWidget(self.viewer, 1)
+        layout.addWidget(button("关闭", self.accept, "Ghost"), 0, Qt.AlignmentFlag.AlignRight)
+        self.show_document(self.choice.currentText())
+
+    def show_document(self, name):
+        try:
+            content = self.files[name].read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
+            self.viewer.setPlainText("无法读取许可文件，请检查程序资源或查阅对应版本的源码。")
+            return
+        if name.endswith(".md"):
+            self.viewer.setMarkdown(content)
+        else:
+            self.viewer.setPlainText(content)
+        self.viewer.verticalScrollBar().setValue(0)
+
+    def follow_link(self, url):
+        if url.toString() in self.files:
+            self.choice.setCurrentText(url.toString())
+        elif url.scheme() == "https":
+            QDesktopServices.openUrl(url)
 
 
 class Window(QMainWindow):
@@ -716,11 +810,10 @@ class Window(QMainWindow):
         self.process_unknown = False
         self.jobs = set()
         self.login_dialogs = {}
-        self.launch_process = None
-        self.launch_profile = ""
         self.launch_busy = False
         self.quit_busy = False
         self.probe_busy = False
+        self.maintenance = ""
         self.page_index = 0
         self.filter_kind = "all"
         self.setWindowTitle("Codex Switcher")
@@ -865,13 +958,17 @@ class Window(QMainWindow):
         )
         self.refresh_pages()
 
+    @property
+    def busy(self):
+        return bool(self.launch_busy or self.quit_busy or self.maintenance)
+
     def poll(self):
-        if self.probe_busy:
+        if self.probe_busy or self.busy:
             return
         self.probe_busy = True
 
         def inspect():
-            processes = desktop_processes()
+            processes = desktop_processes(self.installation.desktop if self.installation else None)
             return processes, observe(self.store, processes)
 
         self.work(inspect, lambda result: self.polled(*result), self.poll_failed)
@@ -1000,13 +1097,15 @@ class Window(QMainWindow):
             layout.addWidget(label("先添加你的第一个账户", "HeroTitle"))
             layout.addWidget(label("从官方登录开始，或连接自己的 API 服务。", "Muted"))
             return hero
-        busy = self.launch_busy or self.quit_busy
+        busy = self.busy
         left = QVBoxLayout()
         left.setSpacing(10)
         route = self.route
         same = route.profile == p["id"] or route.profile == p["kind"] == "chatgpt"
         if busy:
-            route = Observation("正在切换" if self.launch_busy else "正在退出")
+            route = Observation(
+                self.maintenance or ("正在切换" if self.launch_busy else "正在退出")
+            )
         tags = QHBoxLayout()
         tags.setSpacing(8)
         tags.addWidget(badge("已选择" if same else "已选择 · 下次启动使用"))
@@ -1017,6 +1116,8 @@ class Window(QMainWindow):
         detail = label(route.detail, "Small", True)
         detail.setToolTip(route.detail)
         tags.addWidget(detail, 1)
+        if route.recovery_url:
+            tags.addWidget(button("恢复转发", self.recover, "Ghost", "refresh"))
         left.addLayout(tags)
         title = QHBoxLayout()
         title.setSpacing(12)
@@ -1049,6 +1150,25 @@ class Window(QMainWindow):
             else p.get("base_url", "尚未填写接口地址")
         )
         left.addWidget(label(sub, "Muted", True))
+        if not busy and (route.profile or route.target_model or route.request_model):
+            actual = route.request_model or "尚未观测到"
+            line = f"最近请求模型  {actual}"
+            if route.target_model and (not same or route.target_model != p.get("model")):
+                line += f"    ·    运行配置  {route.target_model}"
+            pending_model = same and route.target_model and route.target_model != p.get("model")
+            if pending_model:
+                line += "    ·    档案模型更改尚未应用"
+            if route.rewritten:
+                line += f"    ·    桌面端请求 {route.client_model}，转发时已改为运行配置中的模型"
+            elif route.mismatch:
+                line += "    ·    与运行配置不一致，请检查当前会话的模型选择"
+            info = label(line, "Small", True)
+            info.setToolTip(
+                "共享环境中最近可识别的请求，可能来自其他会话。无法确认服务商内部运行的模型。"
+            )
+            if route.mismatch or route.rewritten or pending_model:
+                info.setStyleSheet("color: #b45309;")
+            left.addWidget(info)
         layout.addLayout(left)
         layout.addWidget(frame("Divider"))
 
@@ -1058,7 +1178,7 @@ class Window(QMainWindow):
         facts.setSpacing(12)
         status, auth_text = self.profile_status(p)
         for caption, value, weight in (
-            ("目标模型", p.get("model") or "官方默认", 4),
+            ("所选目标模型", p.get("model") or "官方默认", 4),
             ("档案状态", auth_text, 5),
             ("推理强度", p.get("effort", "high").upper(), 3),
         ):
@@ -1112,7 +1232,7 @@ class Window(QMainWindow):
             return status
         if not p.get("api_key"):
             return "pending", "待填写密钥"
-        if self.route.profile == p["id"] and not (self.launch_busy or self.quit_busy):
+        if self.route.profile == p["id"] and not self.busy:
             if self.route.tone == "green":
                 return "ready", "对话接口已响应"
             if self.route.tone == "amber":
@@ -1164,7 +1284,7 @@ class Window(QMainWindow):
         active = self.route.profile == p["id"] or (
             self.route.profile == "chatgpt" and p["kind"] == "chatgpt"
         )
-        if self.route.tone == "green" and active and not (self.launch_busy or self.quit_busy):
+        if self.route.tone == "green" and active and not self.busy:
             text = "当前使用   ·   " + (
                 "ChatGPT 登录" if p["kind"] == "chatgpt" else "对话接口已响应"
             )
@@ -1202,6 +1322,9 @@ class Window(QMainWindow):
         self.edit_profile(make_profile(), new=True)
 
     def edit_profile(self, profile, new=False, source=""):
+        if self.busy:
+            self.message("请等待当前操作完成。")
+            return
         dialog = ProfileDialog(self, profile, new, source)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.refresh_pages()
@@ -1245,6 +1368,9 @@ class Window(QMainWindow):
             self.error("无法打开账户目录。")
 
     def remove_profile(self, profile):
+        if self.busy:
+            self.message("请等待当前操作完成。")
+            return
         box = QMessageBox(self)
         box.setWindowTitle("移除账户")
         box.setText("从列表移除「" + profile["name"] + "」？")
@@ -1260,39 +1386,137 @@ class Window(QMainWindow):
             except OSError:
                 self.error("移除失败，请检查数据目录权限。")
 
+    def confirm_api(self, profile, recovering=False):
+        box = QMessageBox(self)
+        box.setWindowTitle("恢复原账户转发" if recovering else "确认 API 服务与数据共享")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setIcon(QMessageBox.Icon.Warning)
+        source = ""
+        if not recovering:
+            if self.route.profile == "chatgpt":
+                source = "当前配置  ChatGPT 官方登录\n"
+            elif self.route.profile:
+                try:
+                    current, _ = recovery_session(self.store, self.processes)
+                    source = f"当前接口  {current['base_url']}\n"
+                except SwitcherError:
+                    source = "当前接口无法核对\n"
+        box.setText(f"{source}目标账户  {profile['name']}\n目标地址  {profile['base_url']}")
+        action = (
+            "仅恢复原转发，不会切换账户、重启桌面端或重发消息。"
+            if recovering
+            else "确认后将通过本机转发使用此服务，已有官方登录会加密暂存。"
+        )
+        box.setInformativeText(
+            action + "\n\n继续旧对话时，历史上下文、代码、文件内容和工具输出可能发送给此服务商。"
+            "请确认你信任这个地址，并有权共享这些数据。是否继续？"
+        )
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        return box.exec() == QMessageBox.StandardButton.Yes
+
+    def run_maintenance(self, title, task, success):
+        self.maintenance = title
+        self.message(title + "…")
+        self.refresh_pages()
+
+        def finish():
+            self.maintenance = ""
+            self.route = Observation("正在核对状态")
+            self.refresh_pages()
+            self.poll()
+
+        def done(_):
+            finish()
+            self.message(success)
+
+        def failed(text, _):
+            finish()
+            self.error(text)
+
+        self.work(task, done, failed)
+
+    def recover(self):
+        if self.busy or self.login_dialogs or not self.route.recovery_url:
+            self.message("请先完成当前操作。")
+            return
+        try:
+            profile, route = recovery_session(self.store, self.processes)
+        except SwitcherError as error:
+            self.error(str(error))
+            return
+        if route.url != self.route.recovery_url or not self.confirm_api(profile, recovering=True):
+            return
+        desktop = self.installation.desktop if self.installation else None
+        self.run_maintenance(
+            "正在恢复转发",
+            lambda: recover_relay(self.store, desktop, route.url),
+            "原账户转发已恢复。请检查上次请求状态，程序不会自动重发。",
+        )
+
+    def restore_config(self):
+        if self.busy or self.login_dialogs:
+            self.message("请先完成当前操作并关闭登录窗口。")
+            return
+        try:
+            original = self.store.original_config()
+        except SwitcherError as error:
+            self.error(str(error))
+            return
+        action = (
+            "首次接管时没有配置文件，将移除当前 config.toml。"
+            if original is None
+            else "将用首次接管前的备份覆盖 config.toml，包括之后手动修改的设置。"
+        )
+        choice = QMessageBox.question(
+            self,
+            "恢复原始 Codex 配置",
+            "请先结束任务。将请求桌面端正常退出，恢复后不会自动启动。\n\n"
+            + action
+            + "当前配置会备份到 config.toml.bak，请先自行保留需要的旧备份。\n\n"
+            "不恢复历史登录。将移除本机转发凭据或加密暂存当前官方登录，之后可能需要重新认证。"
+            "账户档案和对话记录会保留。确定继续吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if choice == QMessageBox.StandardButton.Yes:
+            installation = self.installation
+            self.run_maintenance(
+                "正在恢复原始配置",
+                lambda: self.store.restore_original(installation, original),
+                "原始配置已恢复。请核对接口和认证后直接打开 Codex，从 Switcher 启动会再次应用档案。",
+            )
+
     def launch(self):
         p = copy.deepcopy(self.store.selected)
         if self.login_dialogs:
             self.message("请先完成登录并关闭登录窗口。")
             return
-        if not p or self.launch_busy or self.quit_busy:
+        if not p or self.busy:
             return
         if not self.installation:
             self.navigate(2)
             self.error("未找到 Codex 桌面端，请在应用设置中选择可执行文件。")
             return
-        if p["kind"] == "api" and auth_status(self.store.codex_home())[0] == "ready":
-            choice = QMessageBox.question(
-                self,
-                "切换到 API 服务",
-                "将加密保留当前官方登录，并启用本机转发。继续旧对话时，上下文会发送到所选 API 服务。确认切换吗？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if choice != QMessageBox.StandardButton.Yes:
+        if p["kind"] == "api":
+            try:
+                validate_profile(p)
+            except SwitcherError as error:
+                self.error(str(error))
+                return
+            if not self.confirm_api(p):
+                self.message("已取消切换，桌面端和配置保持原样。")
                 return
         self.launch_busy = True
         self.message("正在请求桌面端退出，退出完成后将自动切换账户并启动…")
         self.refresh_pages()
 
-        def done(process):
+        def done(_process):
             self.launch_busy = False
-            self.route = Observation("正在验证启动状态")
-            self.launch_process = process
-            self.launch_profile = p["id"]
-            self.message("已发出启动请求，正在检查桌面端…")
+            self.route = Observation("等待对话请求验证")
+            self.message("桌面端已启动。发送消息后，工作台会显示最近的对话请求状态。")
             self.refresh_pages()
-            QTimer.singleShot(3500, self.check_launch)
+            self.poll()
 
         def failed(text, error=None):
             self.launch_busy = False
@@ -1300,22 +1524,22 @@ class Window(QMainWindow):
             if isinstance(error, DesktopExitTimeout):
                 choice = QMessageBox.question(
                     self,
-                    "ChatGPT 仍在后台运行",
-                    "Codex 只关闭了窗口，进程仍留在托盘中。\n\n强制结束 ChatGPT 进程可能中断正在运行的任务。确定强制退出并切换账户吗？",
+                    "Codex 仍在后台运行",
+                    "Codex 只关闭了窗口，进程仍留在托盘中。\n\n强制结束 Codex 进程可能中断正在运行的任务。确定强制退出并切换账户吗？",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
                 if choice == QMessageBox.StandardButton.Yes:
                     self.launch_busy = True
                     self.refresh_pages()
-                    self.message("已确认强制退出，正在关闭 ChatGPT…")
+                    self.message("已确认强制退出，正在关闭 Codex…")
                     self.work(
                         lambda: self.force_launch(p),
                         done,
                         lambda message, _: self.launch_failed(message),
                     )
                 else:
-                    self.message("已取消切换，ChatGPT 和配置均保持原样。")
+                    self.message("已取消切换，Codex 和配置均保持原样。")
                 return
             self.error(text)
 
@@ -1330,15 +1554,8 @@ class Window(QMainWindow):
         self.refresh_pages()
         self.error(text)
 
-    def check_launch(self):
-        if self.launch_process and self.launch_process.poll() not in (None, 0):
-            self.error("桌面端进程已退出。请检查安装路径并尝试从开始菜单打开。")
-        else:
-            self.message("已发出启动请求。发送消息后，工作台会显示最近的对话请求状态。")
-        self.poll()
-
     def quit_desktop(self):
-        if not self.installation or not self.processes or self.launch_busy or self.quit_busy:
+        if not self.installation or not self.processes or self.busy:
             return
         self.quit_busy = True
         self.refresh_pages()
@@ -1362,8 +1579,8 @@ class Window(QMainWindow):
             if isinstance(error, DesktopExitTimeout):
                 choice = QMessageBox.question(
                     self,
-                    "ChatGPT 仍在后台运行",
-                    "Codex 只关闭了窗口，进程仍留在托盘中。\n\n强制结束 ChatGPT 进程可能中断正在运行的任务。确定强制退出吗？",
+                    "Codex 仍在后台运行",
+                    "Codex 只关闭了窗口，进程仍留在托盘中。\n\n强制结束 Codex 进程可能中断正在运行的任务。确定强制退出吗？",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
@@ -1376,14 +1593,14 @@ class Window(QMainWindow):
                 else:
                     self.quit_busy = False
                     self.refresh_pages()
-                    self.message("已取消退出，ChatGPT 仍在运行。")
+                    self.message("已取消退出，Codex 仍在运行。")
                 return
             reset_quit(text)
 
         self.work(lambda: request_desktop_exit(self.installation), done, failed)
 
     def login(self):
-        if self.launch_busy:
+        if self.busy:
             self.message("正在切换账户，请稍后登录。")
             return
         if self.processes and self.route.profile and self.route.profile != "chatgpt":
@@ -1417,6 +1634,10 @@ class Window(QMainWindow):
         self.refresh_pages()
 
     def closeEvent(self, event):
+        if self.busy:
+            self.message("操作进行中，结束后即可关闭。")
+            event.ignore()
+            return
         for dialog in list(self.login_dialogs.values()):
             dialog.reject()
         super().closeEvent(event)
@@ -1433,7 +1654,11 @@ class Window(QMainWindow):
         body.setSpacing(14)
         body.addWidget(label("Codex 桌面端", "SectionTitle"))
         body.addWidget(
-            label("支持自动发现 Microsoft Store 安装，也可以手动指定应用。", "Muted", True)
+            label(
+                "支持自动发现 Microsoft Store 安装，也可选择桌面端 ChatGPT.exe 或 Codex.exe。请勿选择命令行程序。",
+                "Muted",
+                True,
+            )
         )
         row = QHBoxLayout()
         path = QLineEdit(
@@ -1486,6 +1711,9 @@ class Window(QMainWindow):
                 "folder",
             )
         )
+        restore = button("恢复原始 Codex 配置", self.restore_config, "Ghost", "refresh")
+        restore.setEnabled(not self.busy)
+        row.addWidget(restore)
         row.addStretch()
         body.addLayout(row)
         layout.addWidget(data_card)
@@ -1505,6 +1733,14 @@ class Window(QMainWindow):
             )
         )
         layout.addWidget(policy)
+        licenses = QHBoxLayout()
+        licenses.addWidget(
+            label("本程序使用 Qt、PySide6 和 Shiboken6（LGPL v3）。", "Small", True), 1
+        )
+        licenses.addWidget(
+            button("第三方软件与许可证", lambda: LicenseDialog(self).exec(), "Ghost")
+        )
+        layout.addLayout(licenses)
         layout.addStretch()
         return scroll(content)
 
@@ -1513,6 +1749,9 @@ class Window(QMainWindow):
             self, "选择 Codex 桌面端应用", "", "桌面端程序 (*.exe)"
         )
         if path:
+            if not is_desktop_image(Path(path)):
+                self.error("请选择 Codex 桌面端目录中的 ChatGPT.exe 或 Codex.exe。")
+                return
             self.store.data["desktop_path"] = path
             try:
                 self.store.save()
@@ -1534,6 +1773,20 @@ def run() -> int:
     app.setApplicationName("Codex Switcher")
     app.setOrganizationName("CodexSwitcher")
     apply_theme(app)
+    try:
+        with exclusive_lock(
+            DEFAULT_ROOT / "instance.lock", "Codex Switcher 已在运行，请使用已打开的窗口。"
+        ):
+            return run_window(app)
+    except SwitcherError as exc:
+        QMessageBox.information(None, "Codex Switcher", str(exc))
+        return 1
+    except OSError:
+        QMessageBox.critical(None, "Codex Switcher", "无法锁定数据目录，请检查文件权限。")
+        return 1
+
+
+def run_window(app):
     try:
         window = Window()
     except SwitcherError as exc:

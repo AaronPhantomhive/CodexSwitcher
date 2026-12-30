@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -20,7 +21,7 @@ import time
 import tomllib
 from urllib.parse import urlsplit
 
-from .storage import SwitcherError, atomic_write, decrypt_key, encrypt_key
+from .storage import SwitcherError, atomic_write, decrypt_key, encrypt_key, exclusive_lock
 
 ALIASES = ("OpenAI", "switcher_api")
 TOKEN_PREFIX = "cs-local-"
@@ -92,10 +93,23 @@ class Route:
             return False
 
 
+def model_name(value):
+    # Only show bounded identifiers. Never copy arbitrary log or request text into diagnostics.
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:+-]{0,127}", value):
+        if not value.lower().startswith(("sk-", "cs-local-")):
+            return value
+    return ""
+
+
 class Relay(ThreadingHTTPServer):
     allow_reuse_address = False
 
-    def __init__(self, home, profile, token, marker):
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def __init__(self, home, profile, token, marker, port=0, instance=""):
         from .core import validate_profile
 
         validate_profile(profile)
@@ -107,20 +121,23 @@ class Relay(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.report = {
             "host": self.target.netloc,
+            "instance": instance,
             "revision": profile.get("revision"),
             "token_hash": hashlib.sha256(token.encode()).hexdigest(),
             "profile": profile["id"],
             "model": self.model,
             "status": 0,
         }
-        super().__init__(("127.0.0.1", 0), Forward)
+        super().__init__(("127.0.0.1", port), Forward)
         self.prefix = f"/switcher/{marker.stem}/v1"
         self.route = Route(f"http://127.0.0.1:{self.server_port}{self.prefix}", token)
         self.report["port"] = self.server_port
 
-    def record(self, status):
+    def record(self, status, client_model=""):
         with self.lock:
-            self.report.update(status=status, at=int(time.time()))
+            self.report.update(
+                status=status, at=int(time.time()), client_model=model_name(client_model)
+            )
             atomic_write(self.marker, json.dumps(self.report))
 
     def handle_error(self, *_):
@@ -181,7 +198,8 @@ class Forward(BaseHTTPRequestHandler):
             payload = json.loads(body)
             if not isinstance(payload, dict) or len(body) != int(length):
                 raise ValueError()
-            if payload.get("model") != relay.model:
+            requested = payload.get("model")
+            if requested != relay.model:
                 payload["model"] = relay.model
                 body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         except (ValueError, UnicodeError, RecursionError):
@@ -215,7 +233,7 @@ class Forward(BaseHTTPRequestHandler):
             with conn.getresponse() as reply:
                 status = reply.status
                 if suffix == "/responses" or status >= 300:
-                    relay.record(status)
+                    relay.record(status, requested)
                 if 300 <= status < 400:
                     return self.reject(502)
                 self.send_response(status)
@@ -242,16 +260,105 @@ class Forward(BaseHTTPRequestHandler):
             conn.close()
 
 
-def start_relay(store, profile):
-    marker = store.root / "routes" / (secrets.token_hex(16) + ".json")
-    token = TOKEN_PREFIX + secrets.token_urlsafe(32)
+def relay_binding(store, profile, route):
+    # The receipt contains no reusable credential. Bind even unsaved edits to the launch.
+    values = [
+        str(store.codex_home()),
+        route.url,
+        route.token,
+        profile["id"],
+        profile.get("revision"),
+        profile["model"],
+        profile["base_url"],
+        profile["api_key"],
+    ]
+    return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+
+def remember_relay(store, profile, route, launched):
+    receipt = dict(
+        profile=profile["id"],
+        binding=relay_binding(store, profile, route),
+        launched=launched,
+        verified=time.time(),
+    )
+    atomic_write(store.root / "active-relay.dpapi", encrypt_key(json.dumps(receipt)))
+
+
+def recovery_session(store, processes):
+    from .core import validate_profile
+
+    try:
+        home = store.codex_home()
+        receipt = json.loads(decrypt_key((store.root / "active-relay.dpapi").read_text("utf-8")))
+        profile = next(p.copy() for p in store.profiles if p["id"] == receipt["profile"])
+        auth = json.loads((home / "auth.json").read_text("utf-8-sig"))
+        url = tomllib.loads((home / "config.toml").read_text("utf-8-sig"))["openai_base_url"]
+        route = Route(url, auth["OPENAI_API_KEY"])
+        if (
+            not LOCAL_URL.fullmatch(url)
+            or profile["kind"] != "api"
+            or not route.token.startswith(TOKEN_PREFIX)
+            or not route.active(home)
+            or receipt["binding"] != relay_binding(store, profile, route)
+            or not any(
+                receipt["launched"] <= p.get("started", 0) <= receipt["verified"] for p in processes
+            )
+        ):
+            raise ValueError()
+        validate_profile(profile)
+        return profile, route
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration, SwitcherError):
+        raise SwitcherError(
+            "无法核对原启动会话、账户或接口。请核对档案后重新启动 Codex。"
+        ) from None
+
+
+def recover_relay(store, desktop, expected_url):
+    from .core import desktop_processes
+
+    with exclusive_lock(store.root / "switch.lock", "正在切换账户，请稍后重试。"):
+        profile, route = recovery_session(store, desktop_processes(desktop))
+        if route.url != expected_url:
+            raise SwitcherError("转发会话已改变，请刷新后重试。")
+        marker = store.root / "routes" / (LOCAL_URL.fullmatch(route.url)[2] + ".json")
+        if marker.exists() and time.time() - marker.stat().st_mtime <= 15:
+            raise SwitcherError("本机转发仍在运行，请刷新后重试。")
+        # Bind the original port exclusively. Never probe a possible stranger with the token.
+        _, child = start_relay(store, profile, desktop=desktop, resume=route)
+        try:
+            confirmed, active = recovery_session(store, desktop_processes(desktop))
+            if active != route or confirmed != profile or child.poll() is not None:
+                raise SwitcherError("恢复期间配置发生变化，已停止本机转发。")
+        except Exception:
+            stop_relay(child, marker)
+            raise
+        return child
+
+
+def start_relay(store, profile, *, desktop=None, resume=None):
+    match = LOCAL_URL.fullmatch(resume.url) if resume else None
+    port = int(match[1]) if match else 0
+    marker = store.root / "routes" / ((match[2] if match else secrets.token_hex(16)) + ".json")
+    token = resume.token if resume else TOKEN_PREFIX + secrets.token_urlsafe(32)
+    instance = secrets.token_hex(16)
     args = [sys.executable]
     if not getattr(sys, "frozen", False):
         args.append(str(Path(__file__).resolve().parents[1] / "app.py"))
     env = dict(os.environ)
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     env["SWITCHER_LAUNCH"] = encrypt_key(
-        json.dumps([str(store.codex_home()), profile, token, str(marker)])
+        json.dumps(
+            [
+                str(store.codex_home()),
+                profile,
+                token,
+                str(marker),
+                port,
+                instance,
+                str(desktop or ""),
+            ]
+        )
     )
     child = subprocess.Popen(
         args + ["--relay"],
@@ -265,22 +372,46 @@ def start_relay(store, profile):
     try:
         while time.monotonic() < deadline and child.poll() is None:
             if marker.exists():
-                port = int(json.loads(marker.read_text("utf-8"))["port"])
-                return Route(f"http://127.0.0.1:{port}/switcher/{marker.stem}/v1", token), child
+                try:
+                    state = json.loads(marker.read_text("utf-8"))
+                except (OSError, ValueError):
+                    state = {}
+                if isinstance(state, dict) and state.get("instance") == instance:
+                    bound = int(state["port"])
+                    return (
+                        Route(f"http://127.0.0.1:{bound}/switcher/{marker.stem}/v1", token),
+                        child,
+                    )
             time.sleep(0.08)
+        if resume:
+            raise SwitcherError("无法恢复原端口，可能已被占用。请核对账户后重启 Codex。")
         raise SwitcherError("本机转发未就绪，已停止切换。")
     except Exception:
+        stop_relay(child, marker, instance)
+        raise
+
+
+def stop_relay(child, marker, instance=None):
+    """Clean up this launch's process and private marker, preserving the original error."""
+    try:
         if child.poll() is None:
             child.terminate()
-        raise
+            child.wait(timeout=5)
+        if not instance or json.loads(marker.read_text("utf-8")).get("instance") == instance:
+            marker.unlink(missing_ok=True)
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        # After rollback the helper also refuses requests when its local token is revoked.
+        pass
 
 
 def serve():
     from .core import desktop_processes
 
-    home, profile, token, path = json.loads(decrypt_key(os.environ.pop("SWITCHER_LAUNCH")))
+    home, profile, token, path, port, instance, desktop = json.loads(
+        decrypt_key(os.environ.pop("SWITCHER_LAUNCH"))
+    )
     marker = Path(path)
-    with Relay(Path(home), profile, token, marker) as server:
+    with Relay(Path(home), profile, token, marker, port, instance) as server:
         try:
             server.record(0)
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -290,9 +421,13 @@ def serve():
                 time.sleep(2)
                 if server.route.active(server.home):
                     activated = True
-                    if desktop_processes():
+                    try:
+                        processes = desktop_processes(Path(desktop) if desktop else None)
+                    except SwitcherError:
+                        processes = None
+                    if processes:
                         running = True
-                    elif running:
+                    elif processes == [] and running:
                         break
                 elif activated:
                     break
@@ -311,9 +446,29 @@ class Observation:
     detail: str = ""
     tone: str = "gray"
     profile: str = ""
+    target_model: str = ""
+    request_model: str = ""
+    client_model: str = ""
+    recovery_url: str = ""
+
+    @property
+    def mismatch(self):
+        return bool(
+            self.request_model and self.target_model and self.request_model != self.target_model
+        )
+
+    @property
+    def rewritten(self):
+        return bool(
+            self.client_model and self.request_model and self.client_model != self.request_model
+        )
 
 
 def recent_request(home, since):
+    return request_diagnostics(home, since)[:2]
+
+
+def request_diagnostics(home, since):
     """Only inspect bounded structured transport diagnostics. Do not return raw log strings."""
     from contextlib import closing
 
@@ -323,31 +478,35 @@ def recent_request(home, since):
         ) as conn:
             rows = conn.execute(
                 """select target,feedback_log_body from logs
-                      where ts>=? and thread_id is not null
+                      where ts>=? and (ts>? or ts_nanos>=?) and thread_id is not null
                       and target in ('codex_http_client::client','feedback_tags')
                       order by ts desc, ts_nanos desc,id desc limit 60""",
-                (int(since),),
+                (int(since), int(since), int((since % 1) * 1_000_000_000)),
             )
             for target, body in rows:
-                if not body or "/responses" not in body:
+                if not isinstance(body, str) or "/responses" not in body:
                     continue
+                field = re.search(
+                    r'(?:^|[\s{,])model=(?:"([^"]{1,128})"|([^\s,}]{1,128})(?=[\s,}]|$))', body
+                )
+                model = model_name(field[1] or field[2]) if field else ""
                 if target == "codex_http_client::client":
                     match = re.search(
                         r"https?://([A-Za-z0-9.-]+(?::\d+)?)/[A-Za-z0-9_./-]*responses\b", body
                     )
                     if match:
                         status = re.search(r"\bstatus[= ](\d{3})", body)
-                        return match[1].lower(), int(status[1]) if status else 0
+                        return match[1].lower(), int(status[1]) if status else 0, model
                 elif 'endpoint="/responses"' in body:
                     if 'auth_error_code="invalid_api_key"' in body:
-                        return "invalid_api_key", 401
+                        return "invalid_api_key", 401, model
                     if 'auth_mode="Chatgpt"' in body and 'auth_error=""' in body:
-                        return "ChatGPT", 0
+                        return "ChatGPT", 0, model
                     if 'auth_mode="ApiKey"' in body:
-                        return "API Key", 0
+                        return "API Key", 0, model
     except sqlite3.Error:
         pass
-    return "", 0
+    return "", 0, ""
 
 
 def observe(store, processes):
@@ -371,7 +530,18 @@ def observe(store, processes):
         if match:
             marker = store.root / "routes" / (match[2] + ".json")
             if not marker.exists() or time.time() - marker.stat().st_mtime > 15:
-                return Observation("本机转发已停止", "请从 Switcher 重新启动 Codex", "amber")
+                try:
+                    original, route = recovery_session(store, processes)
+                except SwitcherError:
+                    return Observation(
+                        "本机转发已停止", "无法核对原会话，请核对账户后重启 Codex", "amber"
+                    )
+                return Observation(
+                    "本机转发已停止",
+                    "原接口 " + urlsplit(original["base_url"]).netloc,
+                    "amber",
+                    recovery_url=route.url,
+                )
             state = json.loads(marker.read_text("utf-8"))
             if (
                 not route_matches(doc, url)
@@ -386,19 +556,22 @@ def observe(store, processes):
             status = state["status"]
             who = state["profile"]
             saved = next((p for p in store.profiles if p["id"] == who), None)
-            if saved and saved.get("revision") != state.get("revision"):
+            if not saved or saved.get("revision") != state.get("revision"):
                 name += "（修改前的档案）"
                 who = ""
             if status == 0 or 200 <= status < 300:
                 target, _ = recent_request(home, max(since, state["at"] + 1 if status else since))
                 if target and target not in ("API Key", "127.0.0.1:" + match[1]):
                     return Observation("请求异常", f"最近请求 {target}，请核对接口", "amber", who)
+            model = model_name(state["model"])
             if status == 0:
-                return Observation("转发已就绪", name + " · 等待首个对话请求", "gray", who)
+                return Observation("转发已就绪", name + " · 等待首个对话请求", "gray", who, model)
+            sent = model if status > 0 else ""
+            client = model_name(state.get("client_model"))
             stamp = time.strftime("%H:%M:%S", time.localtime(state["at"]))
             if 200 <= status < 300:
                 return Observation(
-                    "已生效", f"{name} · {state['model']} · {stamp} HTTP {status}", "green", who
+                    "已生效", f"{name} · {stamp} HTTP {status}", "green", who, model, sent, client
                 )
             detail = {
                 -1: "配置不匹配，已拦截",
@@ -408,8 +581,11 @@ def observe(store, processes):
             }.get(status, f"HTTP {status}")
             if 300 <= status < 400:
                 detail += " 重定向已拦截"
-            return Observation("请求异常", f"{name} · {stamp} {detail}", "amber", who)
-        target, code = recent_request(home, since)
+            return Observation(
+                "请求异常", f"{name} · {stamp} {detail}", "amber", who, model, sent, client
+            )
+        target, code, model = request_diagnostics(home, since)
+        configured = model_name(doc.get("model"))
         if has_chatgpt_login(auth) and route_matches(doc) and not doc.get("chatgpt_base_url"):
             if target == "ChatGPT":
                 return Observation(
@@ -417,11 +593,22 @@ def observe(store, processes):
                     "最近请求使用官方登录 · 日志未显示完整地址",
                     "green",
                     "chatgpt",
+                    configured,
+                    model,
                 )
             if target == "chatgpt.com" and 200 <= code < 300:
-                return Observation("已生效", "chatgpt.com · HTTP " + str(code), "green", "chatgpt")
+                return Observation(
+                    "已生效",
+                    "chatgpt.com · HTTP " + str(code),
+                    "green",
+                    "chatgpt",
+                    configured,
+                    model,
+                )
             if not target:
-                return Observation("已配置 ChatGPT", "等待对话请求验证", "gray", "chatgpt")
+                return Observation(
+                    "已配置 ChatGPT", "等待对话请求验证", "gray", "chatgpt", configured
+                )
         detail = f"最近请求 {target}" if target else "请从 Switcher 重新启动 Codex"
         return Observation("接口待核对", detail + (" · HTTP " + str(code) if code else ""), "amber")
     except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError):

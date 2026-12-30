@@ -8,11 +8,11 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6.QtCore import QThread
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QFrame, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QDialog, QFrame, QLabel, QPushButton, QMessageBox
 from switcher import __version__
 from switcher.core import Installation, Store, SwitcherError, decrypt_key, make_profile
 from switcher.routing import Observation
-from switcher.ui import ProfileDialog, Window, apply_theme
+from switcher.ui import ProfileDialog, Window, apply_theme, LicenseDialog
 
 app = QApplication([])
 apply_theme(app)
@@ -131,12 +131,58 @@ with tempfile.TemporaryDirectory() as temporary:
     else:
         raise AssertionError("Changed endpoint silently reused stored credentials")
     edited.close()
+    # Check API-to-API privacy prompt even when no official login is active.
+    window.polled([{"pid": 1}], Observation("已生效", "old.example", "green", api_profile["id"]))
+    before = config_path.read_bytes()
+    dialogs = []
+
+    def decline(box):
+        dialogs.append((box.text(), box.informativeText(), box.standardButton(box.defaultButton())))
+        return QMessageBox.StandardButton.No
+
+    with patch.object(QMessageBox, "exec", decline), patch.object(window, "work") as work:
+        window.launch()
+        work.assert_not_called()
+    assert not window.busy and config_path.read_bytes() == before
+    prompt, warning, default = dialogs[0]
+    assert store.selected["base_url"] in prompt and "sk-ui-test-not-real" not in prompt
+    assert (
+        "历史上下文" in warning and "代码" in warning and default == QMessageBox.StandardButton.No
+    )
+    window.polled(
+        [{"pid": 1}],
+        Observation("本机转发已停止", "原接口 example.org", "amber", recovery_url="test"),
+    )
+    assert "恢复转发" in visible_buttons()
+    window.select(official_profile["id"])
+    window.polled([{"pid": 1}], Observation("已生效", "", "green", "chatgpt", "target", "sent"))
+    app.processEvents()
+    labels = [w.text() for w in window.stack.currentWidget().findChildren(QLabel)]
+    assert any("sent" in t and "target" in t and "不一致" in t for t in labels)
+    window.polled(
+        [{"pid": 1}],
+        Observation("已生效", "", "green", api_profile["id"], "desired", "desired", "original"),
+    )
+    labels = [w.text() for w in window.stack.currentWidget().findChildren(QLabel)]
+    assert any("original" in t and "desired" in t and "转发时" in t for t in labels)
     window.refresh_pages()
     window.navigate(1)
     assert window.stack.currentIndex() == 1
     window.set_filter("chatgpt")
     window.navigate(2)
     assert window.stack.currentIndex() == 2
+    with patch.object(
+        QMessageBox, "question", return_value=QMessageBox.StandardButton.No
+    ), patch.object(window, "work") as work:
+        visible_buttons()["恢复原始 Codex 配置"].click()
+        work.assert_not_called()
+        assert config_path.read_bytes() == before
+    notices = LicenseDialog(window)
+    assert "Qt" in notices.viewer.toPlainText()
+    for name in notices.files:
+        notices.choice.setCurrentText(name)
+        assert len(notices.viewer.toPlainText()) > 600, name
+    notices.close()
     official = ProfileDialog(window, make_profile("chatgpt"), new=True)
     official.show()
     app.processEvents()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
 import ctypes
 from ctypes import wintypes
@@ -12,6 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,13 +22,30 @@ import uuid
 import tomlkit
 
 from . import __version__
-from .routing import LOCAL_URL, TOKEN_PREFIX, Route, configure, route_matches, start_relay
-from .storage import SwitcherError, atomic_write, decrypt_key, encrypt_key
+from .routing import (
+    LOCAL_URL,
+    TOKEN_PREFIX,
+    Route,
+    configure,
+    route_matches,
+    remember_relay,
+    start_relay,
+    stop_relay,
+)
+from .storage import (
+    SwitcherError,
+    atomic_bytes,
+    atomic_write,
+    decrypt_key,
+    encrypt_key,
+    switch_files,
+)
 
 
 DEFAULT_ROOT = (
     Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "CodexSwitcher"
 )
+MISSING_CONFIG = "The shared config.toml did not exist when Codex Switcher first managed it."
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -279,28 +298,121 @@ class Store:
         except (OSError, ValueError, SwitcherError, tomlkit.exceptions.TOMLKitError):
             return "无法核对接口配置"
 
-    def ensure_original_backup(self, existing: str) -> None:
+    def ensure_original_backup(self, existing: bytes | None) -> None:
         backup = self.root / "original-config.toml"
         marker = self.root / "original-config.missing"
         if backup.exists() or marker.exists():
             return
-        if existing:
-            atomic_write(backup, existing)
+        if existing is not None:
+            atomic_bytes(backup, existing)
         else:
             atomic_write(
                 marker,
-                "The shared config.toml did not exist when Codex Switcher first managed it.\n",
+                MISSING_CONFIG + "\n",
             )
+
+    def original_config(self) -> bytes | None:
+        backup = self.root / "original-config.toml"
+        missing = self.root / "original-config.missing"
+        if backup.exists() == missing.exists():
+            raise SwitcherError("找不到唯一的原始配置备份，无法恢复。")
+        try:
+            if missing.exists():
+                if missing.read_text("utf-8").strip() != MISSING_CONFIG:
+                    raise ValueError()
+                return None
+            raw = backup.read_bytes()
+            doc = tomllib.loads(raw.decode("utf-8-sig"))
+            if LOCAL_URL.fullmatch(doc.get("openai_base_url", "")):
+                raise ValueError()
+            return raw
+        except (OSError, ValueError, TypeError):
+            raise SwitcherError("原始配置备份无效或仍指向临时转发，已停止恢复。") from None
+
+    @staticmethod
+    def _restore_auth(path):
+        try:
+            current = json.loads(path.read_text("utf-8-sig"))
+        except FileNotFoundError:
+            return None
+        except (ValueError, OSError):
+            raise SwitcherError("无法核对 auth.json，已停止恢复。") from None
+        if has_chatgpt_login(current) or (
+            isinstance(current, dict)
+            and set(current) == {"auth_mode", "OPENAI_API_KEY"}
+            and current["auth_mode"] == "apikey"
+            and str(current["OPENAI_API_KEY"]).startswith(TOKEN_PREFIX)
+        ):
+            return current
+        raise SwitcherError(
+            "发现非 Switcher 管理的认证文件，已停止恢复。请先备份并移开 auth.json。"
+        )
+
+    def restore_original(self, installation, expected: bytes | None):
+        home = self.codex_home()
+        path, auth = home / "config.toml", home / "auth.json"
+        self._restore_auth(auth)
+        if self.original_config() != expected:
+            raise SwitcherError("原始备份已改变，请重新确认。")
+        if installation:
+            exit_desktop(installation)
+        with switch_files(self.root, home):
+            if self.original_config() != expected:
+                raise SwitcherError("原始备份已改变，请重新确认。")
+            if desktop_processes(installation.desktop if installation else None):
+                raise SwitcherError("请先退出桌面端，再恢复原始配置。")
+            current = self._restore_auth(auth)
+            if current is not None:
+                # A config backup says nothing about which identity belonged to it.
+                if has_chatgpt_login(current):
+                    atomic_write(self.root / "official.dpapi", encrypt_key(json.dumps(current)))
+                auth.unlink()
+            if path.exists() and (current_config := path.read_bytes()) != expected:
+                atomic_bytes(home / "config.toml.bak", current_config)
+            if expected is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic_bytes(path, expected)
+            (self.root / "active-relay.dpapi").unlink(missing_ok=True)
 
     def prepare(
         self, profile: dict, apply_auth: bool = True, *, route: Route | None = None
     ) -> Path:
+        with self.applied(profile, apply_auth=apply_auth, route=route) as home:
+            return home
+
+    @contextmanager
+    def applied(
+        self,
+        profile: dict,
+        *,
+        apply_auth=True,
+        route: Route | None = None,
+        login_auth: dict | None = None,
+    ):
         validate_profile(profile)
         home = self.codex_home()
-        home.mkdir(parents=True, exist_ok=True)
-        auth = self.auth_payload(profile, route) if apply_auth else None
+        with switch_files(self.root, home):
+            if login_auth is not None:
+                if (
+                    profile["kind"] != "chatgpt"
+                    or not apply_auth
+                    or not has_chatgpt_login(login_auth)
+                ):
+                    raise SwitcherError("登录程序没有返回有效的 ChatGPT 凭据。")
+                auth = login_auth
+            else:
+                auth = self.auth_payload(profile, route) if apply_auth else None
+            self._write_profile(home, profile, route, auth)
+            yield home
+            if apply_auth and not route:
+                (self.root / "active-relay.dpapi").unlink(missing_ok=True)
+                (self.root / "official.dpapi").unlink(missing_ok=True)
+
+    def _write_profile(self, home, profile, route, auth):
         path = home / "config.toml"
-        existing = path.read_bytes().decode("utf-8") if path.exists() else ""
+        original = path.read_bytes() if path.exists() else None
+        existing = (original or b"").decode("utf-8-sig")
         try:
             doc = tomlkit.parse(existing)
         except Exception:
@@ -321,7 +433,6 @@ class Store:
         if not route_matches(tomlkit.parse(rendered), route.url if route else ""):
             raise SwitcherError("无法确认服务商接口配置，已停止切换。")
         changed = rendered != existing
-        existed = path.exists()
         auth_path = home / "auth.json"
         if auth is not None and auth_path.exists():
             try:
@@ -335,28 +446,12 @@ class Store:
             if previous == auth:
                 auth = None
         if changed:
-            self.ensure_original_backup(existing)
-            if existing:
-                atomic_write(home / "config.toml.bak", existing)
+            self.ensure_original_backup(original)
+            if original is not None:
+                atomic_bytes(home / "config.toml.bak", original)
             atomic_write(path, rendered)
         if auth is not None:
-            try:
-                atomic_write(auth_path, json.dumps(auth, ensure_ascii=False, indent=2))
-            except OSError:
-                if changed:
-                    try:
-                        if existed:
-                            atomic_write(path, existing)
-                        else:
-                            path.unlink(missing_ok=True)
-                    except OSError:
-                        raise SwitcherError(
-                            "认证写入失败且配置恢复失败，请检查配置备份。"
-                        ) from None
-                raise SwitcherError("无法写入认证文件，已保留原配置。") from None
-        if apply_auth and not route:
-            (self.root / "official.dpapi").unlink(missing_ok=True)
-        return home
+            atomic_write(auth_path, json.dumps(auth, ensure_ascii=False, indent=2))
 
 
 def auth_status(home: Path) -> tuple[str, str]:
@@ -476,7 +571,7 @@ def discover_installation(override: str = "") -> Installation | None:
     ):
         candidates.extend((prefix / "Codex" / "Codex.exe", prefix / "ChatGPT" / "ChatGPT.exe"))
     for desktop in candidates:
-        if desktop.is_file():
+        if desktop.is_file() and is_desktop_image(desktop):
             cli = desktop.parent / "resources" / "codex.exe"
             recognized = False
             try:
@@ -508,7 +603,35 @@ def process_started(pid):
         kernel.CloseHandle(wintypes.HANDLE(handle))
 
 
-def desktop_processes() -> list[dict]:
+def packaged_desktop(path: Path) -> bool:
+    return (
+        path.name.lower() in ("chatgpt.exe", "codex.exe")
+        and path.parent.name.lower() == "app"
+        and path.parent.parent.name.lower().startswith("openai.codex_")
+        and path.parent.parent.parent.name.lower() == "windowsapps"
+    )
+
+
+def is_desktop_image(path: Path, desktop: Path | None = None) -> bool:
+    if path.name.lower() not in ("chatgpt.exe", "codex.exe"):
+        return False
+    # Bundled CLI and downloaded app-server executables share the GUI filename.
+    if path.name.lower() == "codex.exe" and (
+        path.parent.name.lower() == "resources"
+        or any(p.name.lower() == "bin" and p.parent.name.lower() == "codex" for p in path.parents)
+    ):
+        return False
+    if desktop and path.resolve() == desktop.resolve():
+        return True
+    return packaged_desktop(path) or (path.parent / "resources" / "app.asar").is_file()
+
+
+def desktop_processes(desktop: Path | None = None) -> list[dict]:
+    # A process can disappear between tasklist and querying its image, especially during exit.
+    return _scan_desktop(desktop, retry=True)
+
+
+def _scan_desktop(desktop, *, retry):
     if sys.platform != "win32":
         return []
     result = []
@@ -517,10 +640,17 @@ def desktop_processes() -> list[dict]:
             ["tasklist", "/FO", "CSV", "/NH"], creationflags=NO_WINDOW, timeout=5
         )
         for row in csv.reader(io.StringIO(raw.decode("mbcs", errors="replace"))):
-            if len(row) >= 2 and row[0].lower() == "chatgpt.exe":
-                result.append(
-                    {"name": row[0], "pid": int(row[1]), "started": process_started(int(row[1]))}
-                )
+            if len(row) < 2 or row[0].lower() not in ("chatgpt.exe", "codex.exe"):
+                continue
+            pid = int(row[1])
+            path = process_image(pid)
+            if path is None:
+                if retry:
+                    return _scan_desktop(desktop, retry=False)
+                # Never assume an unreadable process is a command-line tool.
+                raise SwitcherError("无法确认同名进程的程序路径，请检查权限后重试。")
+            if is_desktop_image(path, desktop):
+                result.append({"name": row[0], "pid": pid, "started": process_started(pid)})
         return result
     except (OSError, ValueError, subprocess.SubprocessError):
         raise SwitcherError("暂时无法检测桌面端进程，请稍后刷新。") from None
@@ -577,24 +707,18 @@ def post_close_windows(pids: list[int]) -> int:
 
 def verified_desktop_pids(installation: Installation) -> list[int]:
     verified = []
-    for item in desktop_processes():
+    for item in desktop_processes(installation.desktop):
         path = process_image(item["pid"])
         if path is None:
-            if any(p["pid"] == item["pid"] for p in desktop_processes()):
+            if any(p["pid"] == item["pid"] for p in desktop_processes(installation.desktop)):
                 raise SwitcherError(
                     "无法确认正在运行的桌面端程序路径，未执行退出。请手动退出后重试。"
                 )
             continue
         same = path.resolve() == installation.desktop.resolve()
-        known_package = (
-            path.name.lower() in ("chatgpt.exe", "codex.exe")
-            and path.parent.name.lower() == "app"
-            and path.parent.parent.name.startswith("OpenAI.Codex_")
-            and path.parent.parent.parent.name.lower() == "windowsapps"
-        )
-        if not same and not known_package:
+        if not is_desktop_image(path, installation.desktop) or not (same or packaged_desktop(path)):
             raise SwitcherError(
-                "检测到其他安装位置的 ChatGPT，未自动关闭。请手动退出或检查应用路径。"
+                "检测到其他安装位置的桌面端，未自动关闭。请手动退出或检查应用路径。"
             )
         verified.append(item["pid"])
     return verified
@@ -612,9 +736,9 @@ def force_exit_desktop(installation: Installation) -> None:
     try:
         subprocess.run(args, capture_output=True, creationflags=NO_WINDOW, timeout=12)
     except (OSError, subprocess.TimeoutExpired):
-        raise SwitcherError("强制退出请求未完成，请在任务管理器中退出 ChatGPT 后重试。") from None
+        raise SwitcherError("强制退出请求未完成，请在任务管理器中退出桌面端后重试。") from None
     deadline = time.monotonic() + 8
-    while desktop_processes():
+    while desktop_processes(installation.desktop):
         if time.monotonic() >= deadline:
             raise SwitcherError("强制退出后仍检测到桌面端进程，请稍后重试。")
         time.sleep(0.3)
@@ -622,7 +746,7 @@ def force_exit_desktop(installation: Installation) -> None:
 
 def exit_desktop(installation: Installation, timeout: float = 20) -> None:
     """Request normal Windows app closure; never escalate to forced termination."""
-    running = desktop_processes()
+    running = desktop_processes(installation.desktop)
     if not running:
         return
     verified = verified_desktop_pids(installation)
@@ -639,10 +763,10 @@ def exit_desktop(installation: Installation, timeout: float = 20) -> None:
             ) from None
     deadline = time.monotonic() + timeout
     while True:
-        if not desktop_processes():
+        if not desktop_processes(installation.desktop):
             return
         if time.monotonic() >= deadline:
-            raise DesktopExitTimeout("ChatGPT 关闭了窗口，但进程仍留在托盘中。")
+            raise DesktopExitTimeout("Codex 关闭了窗口，但进程仍留在托盘中。")
         time.sleep(0.4)
 
 
@@ -686,55 +810,86 @@ def launch_desktop(
         force_exit_desktop(installation)
     route = helper = None
     if profile["kind"] == "api":
-        route, helper = start_relay(store, profile)
+        route, helper = start_relay(store, profile, desktop=installation.desktop)
     try:
-        home = store.prepare(profile, route=route)
-        if route:
-            if helper.poll() is not None or not route.active(home):
-                raise SwitcherError("本机转发或密钥与接口不匹配，已停止启动。")
-        elif store.official_provider_override() or auth_status(home)[0] != "ready":
-            raise SwitcherError("未能确认官方登录和接口配置，已停止启动。")
-        return subprocess.Popen(
-            [str(installation.desktop)],
-            cwd=project,
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=NO_WINDOW,
-        )
+        with store.applied(profile, route=route) as home:
+            if route:
+                if helper.poll() is not None or not route.active(home):
+                    raise SwitcherError("本机转发或密钥与接口不匹配，已停止启动。")
+            elif store.official_provider_override() or auth_status(home)[0] != "ready":
+                raise SwitcherError("未能确认官方登录和接口配置，已停止启动。")
+            launched = time.time()
+            process = subprocess.Popen(
+                [str(installation.desktop)],
+                cwd=project,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=NO_WINDOW,
+            )
+            verify_startup(process, installation)
+            if route and (helper.poll() is not None or not route.active(home)):
+                raise SwitcherError("启动期间转发中断或配置不匹配，已回滚。请重新启动 Codex。")
+            if not route and (
+                store.official_provider_override() or auth_status(home)[0] != "ready"
+            ):
+                raise SwitcherError("启动期间官方配置或认证发生异常，已回滚。请重新启动 Codex。")
+            if route:
+                remember_relay(store, profile, route, launched)
+            return process
     except Exception:
-        if helper:
-            helper.terminate()
+        if helper is not None:
+            match = LOCAL_URL.fullmatch(route.url)
+            if match:
+                stop_relay(helper, store.root / "routes" / (match[2] + ".json"))
         raise
 
 
+def verify_startup(process, installation, timeout=3.5):
+    """Some desktop launchers exit successfully after handing off to another process."""
+    deadline = time.monotonic() + timeout
+    try:
+        code = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return
+    if code == 0:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+        if verified_desktop_pids(installation):
+            return
+    raise SwitcherError("桌面端启动后提前退出，已回滚配置和认证。请检查安装路径。")
+
+
 def login_parameters(
-    store: Store, profile: dict, installation: Installation, device: bool = False
-) -> tuple[list[str], Path, dict]:
+    store: Store, profile: dict, installation: Installation, device: bool = False, *, home: Path
+):
+    """Run each login in its own empty home. Never start with existing credentials."""
     if profile["kind"] != "chatgpt":
         raise SwitcherError("请选择 ChatGPT 类型的账户。")
     if installation.cli is None:
         raise SwitcherError("未找到桌面端自带的 Codex 登录程序，请检查安装路径。")
-    store.prepare(profile, apply_auth=False)
+    if home.resolve() == store.codex_home() or any(home.iterdir()):
+        raise SwitcherError("登录需要独立的空目录。")
+    atomic_write(home / "config.toml", 'cli_auth_credentials_store = "file"\n')
     args = [str(installation.cli), "login"]
     if device:
         args.append("--device-auth")
-    return args, store.home(profile), child_environment(store, profile)
+    env = child_environment(store, profile)
+    env["CODEX_HOME"] = str(home)
+    return args, home, env
 
 
-def start_chatgpt_login(
-    store: Store, profile: dict, installation: Installation, device: bool = False
-) -> subprocess.Popen:
-    args, home, env = login_parameters(store, profile, installation, device)
-    return subprocess.Popen(
-        args,
-        env=env,
-        cwd=home,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        creationflags=NO_WINDOW,
-    )
+def apply_login(store, profile, home):
+    try:
+        auth = json.loads((home / "auth.json").read_text("utf-8-sig"))
+    except (OSError, ValueError):
+        raise SwitcherError("没有取得新的登录凭据，原账户保持不变。") from None
+    if not has_chatgpt_login(auth):
+        raise SwitcherError("登录未返回有效的 ChatGPT 凭据，原账户保持不变。")
+    with store.applied(profile, login_auth=auth) as target:
+        if store.official_provider_override() or auth_status(target)[0] != "ready":
+            raise SwitcherError("无法确认官方接口或认证，已回滚。")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

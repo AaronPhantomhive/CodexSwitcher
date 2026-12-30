@@ -1,6 +1,7 @@
 """Build a reproducible text-only release from an explicit list of files."""
 
 import io
+import hashlib
 from pathlib import Path
 import re
 import sys
@@ -12,6 +13,12 @@ FILES = (
     ".github/workflows/release.yml",
     ".gitignore",
     "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "licenses/LGPL-3.0-only.txt",
+    "licenses/GPL-3.0-only.txt",
+    "licenses/pyinstaller.txt",
+    "licenses/tomlkit.txt",
+    "licenses/Python-3.12.10.txt",
     "README.md",
     "SECURITY.md",
     "Start.cmd",
@@ -25,6 +32,7 @@ FILES = (
     "switcher/ui.py",
     "tests/test_core.py",
     "tests/test_routing.py",
+    "tests/test_switching.py",
     "tests/test_privacy.py",
     "tools/build.ps1",
     "tools/preview.py",
@@ -53,6 +61,13 @@ def check_content(name: str, data: bytes) -> None:
         raise ValueError(f"{name}: expected UTF-8 text") from None
     if "\x00" in content:
         raise ValueError(f"{name}: binary file")
+    # The unmodified CPython distribution includes an upstream attribution email.
+    # Only accept that exact license content, including on Windows CRLF checkouts.
+    if name == "licenses/Python-3.12.10.txt":
+        digest = hashlib.sha256(content.replace("\r\n", "\n").encode()).hexdigest()
+        if digest != "a4771d2216653fca4e3472566a762ba8ce5358f6f6599455fe7cfaceb60d14b3":
+            raise ValueError(f"{name}: review changed upstream license")
+        return
     for label, pattern in PATTERNS.items():
         if re.search(pattern, content, re.IGNORECASE):
             raise ValueError(f"{name}: review possible {label}")

@@ -4,6 +4,9 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import os
+import time
+from unittest.mock import patch
 import sqlite3
 import tempfile
 import threading
@@ -17,7 +20,16 @@ from switcher.core import (
     encrypt_key,
     import_current,
 )
-from switcher.routing import Relay, observe, recent_request
+from switcher.routing import (
+    Relay,
+    observe,
+    recent_request,
+    remember_relay,
+    recover_relay,
+    start_relay,
+    stop_relay,
+    LOCAL_URL,
+)
 
 
 class RoutingTests(unittest.TestCase):
@@ -104,6 +116,106 @@ class RoutingTests(unittest.TestCase):
         self.assertNotIn(self.route.token, self.marker.read_text())
         with self.assertRaises(SwitcherError):
             import_current(home=self.home)
+
+    def test_rewritten_model_visible_only_after_request(self):
+        pending = observe(self.store, [{}])
+        self.assertEqual(pending.target_model, "desired")
+        self.assertFalse(pending.request_model)
+        self.send()
+        result = observe(self.store, [{}])
+        self.assertEqual((result.client_model, result.request_model), ("previous", "desired"))
+        self.assertTrue(result.rewritten)
+        self.assertFalse(result.mismatch)
+
+    def test_official_model_uses_same_log_record_and_never_falls_back_to_config(self):
+        official = make_profile("chatgpt")
+        official["model"] = "target"
+        self.store.prepare(official)
+        conn = sqlite3.connect(self.home / "logs_2.sqlite")
+        self.addCleanup(conn.close)
+        conn.execute(
+            "create table logs(id integer primary key,ts,ts_nanos,target,thread_id,feedback_log_body)"
+        )
+        for index, (line, expected) in enumerate(
+            [
+                ('model=actual endpoint="/responses" auth_mode="Chatgpt" auth_error=""', "actual"),
+                (
+                    'model="target" endpoint="/responses" auth_mode="Chatgpt" auth_error=""',
+                    "target",
+                ),
+                ('endpoint="/responses" auth_mode="Chatgpt" auth_error=""', ""),
+                (
+                    'model="private text" endpoint="/responses" auth_mode="Chatgpt" auth_error=""',
+                    "",
+                ),
+            ]
+        ):
+            conn.execute(
+                "insert into logs values(null,?,0,'feedback_tags','demo',?)",
+                (int(time.time()) + 1 + index, line),
+            )
+            conn.commit()
+            result = observe(self.store, [{}])
+            self.assertEqual(result.target_model, "target")
+            self.assertEqual(result.request_model, expected)
+            self.assertEqual(result.mismatch, expected == "actual")
+
+    def test_recover_after_child_termination_uses_same_route_and_original_profile(self):
+        route, child = start_relay(self.store, self.api)
+        try:
+            self.store.prepare(self.api, route=route)
+            processes = [{"started": time.time()}]
+            remember_relay(self.store, self.api, route, time.time() - 1)
+        finally:
+            child.terminate()
+            child.wait(timeout=10)
+        marker = self.store.root / "routes" / (LOCAL_URL.fullmatch(route.url)[2] + ".json")
+        os.utime(marker, (1, 1))
+        self.store.select(self.store.profiles[0]["id"])
+        self.assertEqual(observe(self.store, processes).recovery_url, route.url)
+        self.assertFalse(observe(self.store, [{"started": time.time() + 10}]).recovery_url)
+        before = self.config.read_bytes(), self.auth.read_bytes()
+        with patch("switcher.core.desktop_processes", return_value=processes):
+            restored = recover_relay(self.store, None, route.url)
+        self.addCleanup(stop_relay, restored, marker)
+        self.assertEqual((self.config.read_bytes(), self.auth.read_bytes()), before)
+        self.assertEqual(self.events, [])
+        self.assertEqual(observe(self.store, processes).title, "转发已就绪")
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", int(LOCAL_URL.fullmatch(route.url)[1]), timeout=3
+        )
+        self.addCleanup(conn.close)
+        conn.request(
+            "POST",
+            "/switcher/" + marker.stem + "/v1/responses",
+            b'{"model":"old"}',
+            {"Authorization": "Bearer " + route.token},
+        )
+        with conn.getresponse() as reply:
+            self.assertEqual(reply.status, 200)
+            reply.read()
+        self.assertEqual(self.events[0][2]["model"], "desired")
+
+    def test_recover_rejects_port_conflict_and_changed_profile(self):
+        processes = [{"started": time.time()}]
+        remember_relay(self.store, self.api, self.route, time.time() - 1)
+        os.utime(self.marker, (1, 1))
+        before = self.marker.read_bytes()
+        with patch(
+            "switcher.core.desktop_processes", return_value=processes
+        ), self.assertRaisesRegex(SwitcherError, "原端口"):
+            recover_relay(self.store, None, self.route.url)
+        self.assertEqual(self.marker.read_bytes(), before)
+        self.assertFalse(self.events)
+        self.marker.unlink()
+        self.assertTrue(observe(self.store, processes).recovery_url)
+        self.store.put(dict(self.api, model="other"))
+        self.assertFalse(observe(self.store, processes).recovery_url)
+        with patch("switcher.core.desktop_processes", return_value=processes), patch(
+            "switcher.routing.start_relay"
+        ) as spawn, self.assertRaises(SwitcherError):
+            recover_relay(self.store, None, self.route.url)
+        spawn.assert_not_called()
 
     def test_refuses_foreign_auth_and_path(self):
         self.assertEqual(self.send(token="wrong")[0], 403)
@@ -192,4 +304,5 @@ class RoutingTests(unittest.TestCase):
                 conn.execute("insert into logs values(null,?,0,?,'demo',?)", (ts, target, body))
         conn.close()
         self.assertEqual(recent_request(self.home, 100), ("api.openai.com", 401))
+        self.assertEqual(recent_request(self.home, 100.5), ("", 0))
         self.assertEqual(recent_request(self.home, 101), ("", 0))
