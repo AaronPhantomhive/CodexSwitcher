@@ -7,18 +7,20 @@
 > 独立社区项目，与 OpenAI 无隶属关系。切换账户前请结束正在执行的任务，并先阅读[数据与隐私](#数据与隐私)。
 
 <p align="center">
-  <a href="https://github.com/AaronPhantomhive/CodexSwitcher/releases/download/v0.1.2/CodexSwitcher-Windows.exe"><strong>下载 v0.1.2 · Windows x64</strong></a>
+  <a href="https://github.com/AaronPhantomhive/CodexSwitcher/releases/download/v0.1.3/CodexSwitcher-Windows.exe"><strong>下载 v0.1.3 · Windows x64</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/AaronPhantomhive/CodexSwitcher/releases/download/v0.1.2/CodexSwitcher-source.zip">下载源码 ZIP</a>
+  <a href="https://github.com/AaronPhantomhive/CodexSwitcher/releases/download/v0.1.3/CodexSwitcher-source.zip">下载源码 ZIP</a>
   &nbsp; · &nbsp;
   <a href="https://github.com/AaronPhantomhive/CodexSwitcher/releases">所有版本</a>
 </p>
 
-## v0.1.2 更新内容
+## v0.1.3 更新内容
 
-- 修复切换账户后，部分历史会话的对话或上下文压缩请求仍发往原服务商的问题。切回 ChatGPT 时会恢复官方认证和默认接口。
-- 工作台区分「已选择」和「当前使用」，可查看最近一次 API 请求的目标主机、模型和响应状态。
-- 保留原有会话历史。用 API 档案继续旧对话前，请确认对话内容适合发送给所选服务商。
+- 增加账户切换互斥锁与失败回滚，启动检查失败时恢复配置和认证，并提供恢复原始配置入口。
+- ChatGPT 登录改为在独立临时目录完成，仅在成功后应用凭据，避免取消或失败的登录影响现有配置。
+- 支持恢复意外停止的本机转发，工作台显示目标模型、最近请求模型及转发改写情况。
+- 改进桌面端进程识别，增加单实例控制和 API 数据共享确认。
+- 补充切换与恢复测试、第三方许可声明及打包资源。
 
 ---
 
